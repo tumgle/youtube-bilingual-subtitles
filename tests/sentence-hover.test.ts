@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SENTENCE_HOVER_DELAY_MS } from '../src/shared/constants';
+import {
+  DEFAULT_SYNC_SETTINGS,
+  SENTENCE_HOVER_DELAY_MS,
+  SYNC_STORAGE_KEY,
+} from '../src/shared/constants';
 import { buildTranslationCacheKey } from '../src/shared/hash';
+import { getSyncSettings } from '../src/shared/storage';
 import type { CaptionTrack, Sentence } from '../src/shared/types';
+import { shouldSeekOnRowClick } from '../src/content/panel';
 import {
   computeSentenceTooltipPosition,
   SentenceHoverController,
@@ -62,9 +68,15 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
     vi.useRealTimers();
   });
 
-  function setup(initial?: { activeMode?: boolean; lookupOpen?: boolean; delayMs?: number }) {
+  function setup(initial?: {
+    activeMode?: boolean;
+    lookupOpen?: boolean;
+    hoverLookupEnabled?: boolean;
+    delayMs?: number;
+  }) {
     let activeMode = initial?.activeMode ?? true;
     let lookupOpen = initial?.lookupOpen ?? false;
+    let hoverLookupEnabled = initial?.hoverLookupEnabled ?? false;
     const onTriggerSentence = vi.fn();
     const onCancelAndHide = vi.fn();
 
@@ -72,6 +84,7 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
       hoverDelayMs: initial?.delayMs ?? SENTENCE_HOVER_DELAY_MS,
       isActiveMode: () => activeMode,
       isLookupPopoverOpen: () => lookupOpen,
+      isHoverLookupEnabled: () => hoverLookupEnabled,
       onTriggerSentence,
       onCancelAndHide,
     });
@@ -85,6 +98,9 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
       },
       setLookupOpen: (v: boolean) => {
         lookupOpen = v;
+      },
+      setHoverLookupEnabled: (v: boolean) => {
+        hoverLookupEnabled = v;
       },
     };
   }
@@ -193,6 +209,100 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
     });
     expect(abovePos.placement).toBe('above');
     expect(abovePos.top + 52).toBeLessThanOrEqual(bottomRow.top);
+  });
+
+  it('triggers sentence translation on words by default (hoverLookup=false) and suppresses on words only when hoverLookup=true', () => {
+    // 1. Default LR-style mode (hoverLookup=false): hovering a word inside a row still triggers sentence translation at 400ms
+    const def = setup({ hoverLookupEnabled: false });
+    def.ctrl.onRowEnter({ sentenceId: 's_0', meta: { text: 'row 0' } });
+    def.ctrl.onWordEnter('s_0');
+    vi.advanceTimersByTime(SENTENCE_HOVER_DELAY_MS);
+    expect(def.onTriggerSentence).toHaveBeenCalledTimes(1);
+    expect(def.ctrl.getActiveSentenceId()).toBe('s_0');
+
+    // Left-clicking that word opens lookup popover and immediately closes the sentence tooltip
+    def.setLookupOpen(true);
+    def.ctrl.onLookupPopoverOpened();
+    expect(def.onCancelAndHide).toHaveBeenCalledTimes(1);
+    expect(def.ctrl.getActiveSentenceId()).toBeNull();
+
+    // 2. Opt-in hoverLookup=true: hovering a word suppresses sentence translation; moving off the word to row space triggers it
+    const optIn = setup({ hoverLookupEnabled: true });
+    optIn.ctrl.onRowEnter({ sentenceId: 's_1', meta: { text: 'row 1' } });
+    optIn.ctrl.onWordEnter('s_1');
+    vi.advanceTimersByTime(SENTENCE_HOVER_DELAY_MS + 200);
+    expect(optIn.onTriggerSentence).not.toHaveBeenCalled();
+
+    // Move pointer from word to non-word area of the same row -> starts 400ms timer and triggers
+    optIn.ctrl.onWordLeave('s_1');
+    vi.advanceTimersByTime(SENTENCE_HOVER_DELAY_MS - 1);
+    expect(optIn.onTriggerSentence).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(optIn.onTriggerSentence).toHaveBeenCalledTimes(1);
+    expect(optIn.ctrl.getActiveSentenceId()).toBe('s_1');
+
+    // Moving back onto a word while hoverLookup=true hides the sentence tooltip immediately
+    optIn.ctrl.onWordEnter('s_1');
+    expect(optIn.onCancelAndHide).toHaveBeenCalledTimes(1);
+    expect(optIn.ctrl.getActiveSentenceId()).toBeNull();
+  });
+
+  it('seeks only on timestamp or non-word row space, never on clicking a word', () => {
+    const wordSpan = {
+      classList: { contains: (c: string) => c === 'word' },
+      closest: (sel: string) => (sel === '.word' ? {} : null),
+    } as unknown as EventTarget;
+    const nestedInWord = {
+      classList: { contains: () => false },
+      closest: (sel: string) => (sel === '.word' ? {} : null),
+    } as unknown as EventTarget;
+    const timestampEl = {
+      classList: { contains: (c: string) => c === 'ts' },
+      closest: () => null,
+    } as unknown as EventTarget;
+    const rowSpaceEl = {
+      classList: { contains: (c: string) => c === 'row' },
+      closest: () => null,
+    } as unknown as EventTarget;
+
+    expect(shouldSeekOnRowClick(wordSpan)).toBe(false);
+    expect(shouldSeekOnRowClick(nestedInWord)).toBe(false);
+    expect(shouldSeekOnRowClick(timestampEl)).toBe(true);
+    expect(shouldSeekOnRowClick(rowSpaceEl)).toBe(true);
+  });
+
+  it('defaults hoverLookup to false for new users while preserving hoverLookup=true for existing users', async () => {
+    expect(DEFAULT_SYNC_SETTINGS.hoverLookup).toBe(false);
+
+    const prevChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    try {
+      // New user (no saved hoverLookup) -> defaults to false
+      (globalThis as unknown as { chrome: unknown }).chrome = {
+        storage: {
+          sync: {
+            get: vi.fn(async () => ({})),
+          },
+        },
+      };
+      const fresh = await getSyncSettings();
+      expect(fresh.hoverLookup).toBe(false);
+
+      // Existing user who already saved hoverLookup=true -> preserved untouched
+      (globalThis as unknown as { chrome: unknown }).chrome = {
+        storage: {
+          sync: {
+            get: vi.fn(async (key: string) => ({
+              [key]: { hoverLookup: true },
+            })),
+          },
+        },
+      };
+      const existing = await getSyncSettings();
+      expect(existing.hoverLookup).toBe(true);
+      expect(SYNC_STORAGE_KEY).toBe('ytSubSyncSettings');
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = prevChrome;
+    }
   });
 });
 

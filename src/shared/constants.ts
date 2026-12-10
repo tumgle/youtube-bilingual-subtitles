@@ -7,7 +7,7 @@ export const DEFAULT_SYNC_SETTINGS: SyncSettings = {
   translationSource: 'youtube',
   asrTranslationSource: 'chrome',
   pauseOnLookup: true,
-  hoverLookup: true,
+  hoverLookup: false,
   panelCollapsed: false,
   debugMode: false,
   overlayEnabled: false,

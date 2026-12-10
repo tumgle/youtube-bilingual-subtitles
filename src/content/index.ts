@@ -109,8 +109,16 @@ class YouTubeSubtitleController {
       onToggleOverlay: () => void this.handleToggleOverlay(),
       onLookupTerm: (term, sentence, rect, trigger) =>
         this.handleLookupTerm(term, sentence, rect, trigger),
-      onWordHoverEnter: (meta) => this.hoverController.onWordEnter({ key: meta.key, meta }),
-      onWordHoverLeave: (key) => this.hoverController.onWordLeave(key),
+      onWordHoverEnter: (meta) => {
+        this.sentenceHoverController.onWordEnter(meta.sentence.id);
+        this.hoverController.onWordEnter({ key: meta.key, meta });
+      },
+      onWordHoverLeave: (key) => {
+        const sep = key.lastIndexOf(':');
+        const sentenceId = sep >= 0 ? key.slice(0, sep) : key;
+        this.sentenceHoverController.onWordLeave(sentenceId);
+        this.hoverController.onWordLeave(key);
+      },
       onRowHoverEnter: (meta) =>
         this.sentenceHoverController.onRowEnter({ sentenceId: meta.sentence.id, meta }),
       onRowHoverLeave: (sentenceId) => this.sentenceHoverController.onRowLeave(sentenceId),
@@ -139,8 +147,16 @@ class YouTubeSubtitleController {
     this.overlay = new VideoSubtitleOverlay({
       onLookupTerm: (term, sentence, rect, trigger) =>
         this.handleLookupTerm(term, sentence, rect, trigger),
-      onWordHoverEnter: (meta) => this.hoverController.onWordEnter({ key: meta.key, meta }),
-      onWordHoverLeave: (key) => this.hoverController.onWordLeave(key),
+      onWordHoverEnter: (meta) => {
+        this.sentenceHoverController.onWordEnter(meta.sentence.id);
+        this.hoverController.onWordEnter({ key: meta.key, meta });
+      },
+      onWordHoverLeave: (key) => {
+        const sep = key.lastIndexOf(':');
+        const sentenceId = sep >= 0 ? key.slice(0, sep) : key;
+        this.sentenceHoverController.onWordLeave(sentenceId);
+        this.hoverController.onWordLeave(key);
+      },
       onDragStateChange: (dragging) => this.hoverController.setDragging(dragging),
       onWordClickOrPin: () => this.hoverController.onClickOrPin(),
       onPositionChange: (bottomPercent) => {
@@ -173,6 +189,7 @@ class YouTubeSubtitleController {
     this.sentenceHoverController = new SentenceHoverController<RowHoverMeta>({
       isActiveMode: () => this.settings.extensionEnabled && this.settings.displayMode === 'original',
       isLookupPopoverOpen: () => this.popover.isOpen(),
+      isHoverLookupEnabled: () => this.settings.hoverLookup,
       onTriggerSentence: (target) => {
         void this.handleSentenceHoverTranslate(target.meta);
       },

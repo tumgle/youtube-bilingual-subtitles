@@ -28,6 +28,20 @@ export interface RowHoverMeta {
   getPanelRect: () => DOMRect;
 }
 
+/**
+ * Row click seeks playback ONLY when clicking timestamp or non-word space, never when clicking a `.word` span.
+ */
+export function shouldSeekOnRowClick(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return true;
+  const el = target as {
+    classList?: { contains?: (c: string) => boolean };
+    closest?: (sel: string) => unknown;
+  };
+  if (el.classList?.contains?.('word')) return false;
+  if (typeof el.closest === 'function' && el.closest('.word')) return false;
+  return true;
+}
+
 export interface PanelCallbacks {
   onModeChange: (mode: DisplayMode) => void;
   onTargetLangChange: (lang: string) => void;
@@ -644,8 +658,10 @@ export class SubtitlePanel {
         this.callbacks.onRowHoverLeave?.(sentence.id);
       });
 
-      rowEl.addEventListener('click', () => {
+      rowEl.addEventListener('click', (e: MouseEvent) => {
+        if (e.button !== 0) return;
         if (Date.now() < this.suppressRowClickUntil) return;
+        if (!shouldSeekOnRowClick(e.target)) return;
         this.callbacks.onSeek(sentence.start, sentence.index);
       });
 

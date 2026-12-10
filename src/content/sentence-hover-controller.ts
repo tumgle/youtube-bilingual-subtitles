@@ -11,6 +11,8 @@ export interface SentenceHoverControllerOptions<TMeta = unknown> {
   isActiveMode: () => boolean;
   /** True when the word-lookup popover (hover or pinned) is currently open. */
   isLookupPopoverOpen: () => boolean;
+  /** True only when the user manually enabled hover-to-lookup-word in settings (default false). */
+  isHoverLookupEnabled?: () => boolean;
   onTriggerSentence: (target: HoverSentenceTarget<TMeta>) => void;
   onCancelAndHide: () => void;
 }
@@ -27,6 +29,8 @@ export class SentenceHoverController<TMeta = unknown> {
   private readonly opts: SentenceHoverControllerOptions<TMeta>;
 
   private dragging = false;
+  private hoveredRowTarget: HoverSentenceTarget<TMeta> | null = null;
+  private hoveredWordSentenceId: string | null = null;
   private pendingTarget: HoverSentenceTarget<TMeta> | null = null;
   private activeSentenceId: string | null = null;
   private hoverTimer: ReturnType<typeof setTimeout> | null = null;
@@ -48,10 +52,16 @@ export class SentenceHoverController<TMeta = unknown> {
   }
 
   onRowEnter(target: HoverSentenceTarget<TMeta>): void {
+    this.hoveredRowTarget = target;
     this.clearTimer();
     this.pendingTarget = null;
 
-    if (!this.opts.isActiveMode() || this.dragging || this.opts.isLookupPopoverOpen()) {
+    if (
+      !this.opts.isActiveMode() ||
+      this.dragging ||
+      this.opts.isLookupPopoverOpen() ||
+      this.isSuppressedByWordHover(target.sentenceId)
+    ) {
       if (this.activeSentenceId !== null) {
         this.activeSentenceId = null;
         this.opts.onCancelAndHide();
@@ -68,21 +78,16 @@ export class SentenceHoverController<TMeta = unknown> {
       this.opts.onCancelAndHide();
     }
 
-    this.pendingTarget = target;
-    this.hoverTimer = setTimeout(() => {
-      this.hoverTimer = null;
-      const fired = this.pendingTarget;
-      this.pendingTarget = null;
-      if (!fired) return;
-      if (!this.opts.isActiveMode() || this.dragging || this.opts.isLookupPopoverOpen()) {
-        return;
-      }
-      this.activeSentenceId = fired.sentenceId;
-      this.opts.onTriggerSentence(fired);
-    }, this.hoverDelayMs);
+    this.scheduleHoverTrigger(target);
   }
 
   onRowLeave(sentenceId: string): void {
+    if (this.hoveredRowTarget?.sentenceId === sentenceId) {
+      this.hoveredRowTarget = null;
+    }
+    if (this.hoveredWordSentenceId === sentenceId) {
+      this.hoveredWordSentenceId = null;
+    }
     if (this.pendingTarget?.sentenceId === sentenceId) {
       this.clearTimer();
       this.pendingTarget = null;
@@ -93,6 +98,35 @@ export class SentenceHoverController<TMeta = unknown> {
     }
   }
 
+  /**
+   * Track pointer entering a `.word` span inside a sidebar row.
+   * When hoverLookup is OFF (default), hovering a word does NOT suppress sentence translation.
+   * When hoverLookup is ON (opt-in), hovering a word suppresses sentence translation in favor of word hover lookup.
+   */
+  onWordEnter(sentenceId: string): void {
+    this.hoveredWordSentenceId = sentenceId;
+    if (this.isSuppressedByWordHover(sentenceId)) {
+      this.cancelAndReset();
+    }
+  }
+
+  onWordLeave(sentenceId: string): void {
+    if (this.hoveredWordSentenceId === sentenceId) {
+      this.hoveredWordSentenceId = null;
+    }
+    if (
+      this.opts.isHoverLookupEnabled?.() &&
+      this.hoveredRowTarget?.sentenceId === sentenceId &&
+      this.activeSentenceId === null &&
+      this.hoverTimer === null &&
+      this.opts.isActiveMode() &&
+      !this.dragging &&
+      !this.opts.isLookupPopoverOpen()
+    ) {
+      this.scheduleHoverTrigger(this.hoveredRowTarget);
+    }
+  }
+
   /** Called whenever a word-lookup popover opens (hover or click/drag) so both never appear together. */
   onLookupPopoverOpened(): void {
     this.cancelAndReset();
@@ -100,12 +134,41 @@ export class SentenceHoverController<TMeta = unknown> {
 
   /** Called when switching display mode, video, track, translation source, disabling extension, or scrolling list. */
   onModeOrContextReset(): void {
+    this.hoveredRowTarget = null;
+    this.hoveredWordSentenceId = null;
     this.cancelAndReset();
   }
 
   reset(): void {
     this.dragging = false;
+    this.hoveredRowTarget = null;
+    this.hoveredWordSentenceId = null;
     this.cancelAndReset();
+  }
+
+  private isSuppressedByWordHover(sentenceId: string): boolean {
+    return Boolean(this.opts.isHoverLookupEnabled?.() && this.hoveredWordSentenceId === sentenceId);
+  }
+
+  private scheduleHoverTrigger(target: HoverSentenceTarget<TMeta>): void {
+    this.clearTimer();
+    this.pendingTarget = target;
+    this.hoverTimer = setTimeout(() => {
+      this.hoverTimer = null;
+      const fired = this.pendingTarget;
+      this.pendingTarget = null;
+      if (!fired) return;
+      if (
+        !this.opts.isActiveMode() ||
+        this.dragging ||
+        this.opts.isLookupPopoverOpen() ||
+        this.isSuppressedByWordHover(fired.sentenceId)
+      ) {
+        return;
+      }
+      this.activeSentenceId = fired.sentenceId;
+      this.opts.onTriggerSentence(fired);
+    }, this.hoverDelayMs);
   }
 
   private cancelAndReset(): void {
