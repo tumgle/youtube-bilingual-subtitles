@@ -4,7 +4,10 @@ import {
   findLeftControlsAnchorChild,
   PLAYER_TOGGLE_ATTR,
   PLAYER_TOGGLE_HOST_ID,
+  PLAYER_TOGGLE_LABEL_OFF,
+  PLAYER_TOGGLE_LABEL_ON,
   PlayerControlToggle,
+  TOGGLE_SHADOW_CSS,
 } from '../src/content/player-toggle';
 import { DEFAULT_SYNC_SETTINGS, SYNC_STORAGE_KEY } from '../src/shared/constants';
 import { getSyncSettings, saveSyncSettings } from '../src/shared/storage';
@@ -503,7 +506,7 @@ describe('PlayerControlToggle', () => {
     toggle.stopWatching();
   });
 
-  it('toggles ON/OFF state cleanly on click, stops player click bubbling, and uses own icon/label', () => {
+  it('renders an icon-only 48x48 button, toggles ON/OFF aria/class/label on click, and stops player click bubbling', () => {
     const dom = buildYouTubePlayerDom();
     const onToggle = vi.fn();
     const toggle = new PlayerControlToggle(
@@ -512,18 +515,25 @@ describe('PlayerControlToggle', () => {
     );
     toggle.ensureMounted();
 
+    const host = toggle.getHost() as unknown as FakeElement;
     const btn = toggle.getButton() as unknown as FakeElement;
-    const stateText = btn.querySelector('.state-text')!;
-    const labelText = btn.querySelector('.label')!;
-    const iconWrap = btn.querySelector('.brand-icon')!;
 
-    // Uses own icon & Chinese/ON-OFF label, never Language Reactor branding
-    expect(iconWrap.innerHTML).toContain('<svg');
-    expect(labelText.textContent).toBe('双语');
-    expect(labelText.textContent).not.toMatch(/LR|Language Reactor/i);
-    expect(stateText.textContent).toBe('ON');
+    // Icon-only button matching YouTube native 48x48 click target & 24px SVG icon (no text or capsule)
+    expect(host.style.width).toBe('48px');
+    expect(TOGGLE_SHADOW_CSS).toContain('width: 48px;');
+    expect(TOGGLE_SHADOW_CSS).toContain('height: 48px;');
+    expect(TOGGLE_SHADOW_CSS).toContain('background: transparent;');
+    expect(btn.innerHTML).toContain('<svg');
+    expect(btn.innerHTML).toContain('width="24" height="24"');
+    expect(btn.innerHTML).toContain('class="bar-orig"');
+    expect(btn.innerHTML).toContain('class="bar-trans"');
+    expect(btn.innerHTML).toContain('class="off-slash"');
+    expect(btn.innerHTML).not.toMatch(/双语|LR|Language Reactor|\bON\b|\bOFF\b/);
     expect(btn.classList.contains('is-on')).toBe(true);
+    expect(btn.classList.contains('is-off')).toBe(false);
     expect(btn.getAttribute('aria-pressed')).toBe('true');
+    expect(btn.getAttribute('aria-label')).toBe(PLAYER_TOGGLE_LABEL_ON);
+    expect(btn.title).toBe(PLAYER_TOGGLE_LABEL_ON);
 
     // Mousedown / dblclick stop propagation so YouTube player does not pause or fullscreen
     expect(btn.dispatch('mousedown').propagationStopped).toBe(true);
@@ -536,24 +546,29 @@ describe('PlayerControlToggle', () => {
     expect(btn.blurCount).toBe(1);
     expect(onToggle).toHaveBeenLastCalledWith(false);
     expect(toggle.isEnabled()).toBe(false);
-    expect(stateText.textContent).toBe('OFF');
     expect(btn.classList.contains('is-off')).toBe(true);
+    expect(btn.classList.contains('is-on')).toBe(false);
     expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(btn.getAttribute('aria-label')).toBe(PLAYER_TOGGLE_LABEL_OFF);
+    expect(btn.title).toBe(PLAYER_TOGGLE_LABEL_OFF);
 
     // Click OFF -> ON
     btn.dispatch('click', { detail: 1 });
     expect(onToggle).toHaveBeenLastCalledWith(true);
     expect(toggle.isEnabled()).toBe(true);
-    expect(stateText.textContent).toBe('ON');
     expect(btn.classList.contains('is-on')).toBe(true);
+    expect(btn.classList.contains('is-off')).toBe(false);
     expect(btn.getAttribute('aria-pressed')).toBe('true');
+    expect(btn.getAttribute('aria-label')).toBe(PLAYER_TOGGLE_LABEL_ON);
+    expect(btn.title).toBe(PLAYER_TOGGLE_LABEL_ON);
 
     // External sync (e.g. popup/options storage change) updates UI without re-calling onToggle
     onToggle.mockClear();
     toggle.setEnabled(false);
     expect(onToggle).not.toHaveBeenCalled();
-    expect(stateText.textContent).toBe('OFF');
+    expect(btn.classList.contains('is-off')).toBe(true);
     expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(btn.getAttribute('aria-label')).toBe(PLAYER_TOGGLE_LABEL_OFF);
   });
 
   it('persists extensionEnabled in chrome.storage.sync and defaults to true', async () => {

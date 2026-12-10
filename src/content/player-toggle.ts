@@ -1,6 +1,9 @@
 export const PLAYER_TOGGLE_HOST_ID = 'yt-sub-player-toggle-host';
 export const PLAYER_TOGGLE_ATTR = 'data-yt-sub-player-toggle';
 
+export const PLAYER_TOGGLE_LABEL_ON = '双语字幕：已开启（点击关闭）';
+export const PLAYER_TOGGLE_LABEL_OFF = '双语字幕：已关闭（点击开启）';
+
 export interface PlayerToggleCallbacks {
   onToggle: (nextEnabled: boolean) => void;
 }
@@ -11,14 +14,16 @@ export interface PlayerToggleOptions {
   scheduleMicrotask?: (fn: () => void) => void;
 }
 
-const TOGGLE_SHADOW_CSS = `
+export const TOGGLE_SHADOW_CSS = `
 :host {
   display: inline-flex;
   align-items: center;
-  vertical-align: middle;
+  justify-content: center;
+  vertical-align: top;
+  width: 48px;
   height: 100%;
+  min-height: 48px;
   flex-shrink: 0;
-  font-family: "YouTube Sans", "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
 }
 
 *, *::before, *::after {
@@ -26,129 +31,143 @@ const TOGGLE_SHADOW_CSS = `
 }
 
 .toggle-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 10px 0 7px;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
   margin: 0;
-  border-radius: 9999px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(24, 24, 28, 0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  color: #ffffff;
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
-  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease, transform 0.1s ease;
+  transition: background 0.16s ease, transform 0.12s ease, opacity 0.18s ease;
 }
 
 .toggle-btn:hover {
-  background: rgba(36, 36, 44, 0.88);
-  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .toggle-btn:active {
-  transform: scale(0.97);
+  transform: scale(0.92);
 }
 
 .toggle-btn:focus-visible {
   outline: 2px solid #60a5fa;
-  outline-offset: 2px;
+  outline-offset: -3px;
 }
 
-.toggle-btn.is-off {
-  background: rgba(24, 24, 28, 0.52);
-  border-color: rgba(255, 255, 255, 0.15);
-  color: rgba(255, 255, 255, 0.72);
+.toggle-icon {
+  width: 24px;
+  height: 24px;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65));
+  transition: opacity 0.18s ease, transform 0.16s ease;
 }
 
-.toggle-btn.is-off:hover {
-  background: rgba(32, 32, 38, 0.72);
-  border-color: rgba(255, 255, 255, 0.28);
-  color: rgba(255, 255, 255, 0.9);
+.toggle-btn:hover .toggle-icon {
+  transform: scale(1.04);
 }
 
-.brand-icon {
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: filter 0.15s ease, opacity 0.15s ease;
+.toggle-btn.is-off .toggle-icon {
+  opacity: 0.72;
 }
 
-.toggle-btn.is-off .brand-icon {
-  filter: grayscale(1);
-  opacity: 0.62;
+.toggle-btn.is-off:hover .toggle-icon {
+  opacity: 0.92;
 }
 
-.label {
-  font-size: 12px;
-  font-weight: 600;
+.frame {
+  fill: rgba(15, 23, 42, 0.5);
+  stroke: url(#ytSubFrameGrad);
+  stroke-width: 1.85;
+  transition: fill 0.18s ease, stroke 0.18s ease;
 }
 
-.state-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 9999px;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  background: rgba(34, 197, 94, 0.24);
-  color: #86efac;
+.bar-orig {
+  fill: #ffffff;
+  transition: fill 0.18s ease, opacity 0.18s ease;
 }
 
-.state-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #4ade80;
-  box-shadow: 0 0 6px rgba(74, 222, 128, 0.75);
+.bar-trans {
+  fill: url(#ytSubGoldGrad);
+  transition: fill 0.18s ease, opacity 0.18s ease;
 }
 
-.toggle-btn.is-off .state-pill {
-  background: rgba(255, 255, 255, 0.12);
-  color: rgba(255, 255, 255, 0.65);
+.off-slash {
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scale(0.85);
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
 
-.toggle-btn.is-off .state-dot {
-  background: rgba(255, 255, 255, 0.45);
-  box-shadow: none;
+.slash-casing {
+  stroke: rgba(15, 23, 42, 0.62);
+  stroke-width: 3.4;
+  stroke-linecap: round;
+}
+
+.slash-line {
+  stroke: rgba(255, 255, 255, 0.92);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+}
+
+.toggle-btn.is-off .frame {
+  fill: rgba(15, 23, 42, 0.26);
+  stroke: rgba(255, 255, 255, 0.62);
+  stroke-width: 1.75;
+}
+
+.toggle-btn.is-off .bar-orig {
+  fill: rgba(255, 255, 255, 0.6);
+}
+
+.toggle-btn.is-off .bar-trans {
+  fill: rgba(255, 255, 255, 0.44);
+}
+
+.toggle-btn.is-off .off-slash {
+  opacity: 1;
+  transform: scale(1);
 }
 `;
 
-// Inline SVG matching this extension's own icon (public/icons/icon128.png)
-const BRAND_ICON_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
+// Crisp bilingual subtitle mark: rounded subtitle frame with white original line & warm-gold translation line
+export const TOGGLE_ICON_SVG = `<svg class="toggle-icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
   <defs>
-    <linearGradient id="ytSubToggleBg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#e52d27" />
-      <stop offset="100%" stop-color="#b91c3a" />
+    <linearGradient id="ytSubFrameGrad" x1="2" y1="4" x2="22" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#3b82f6" />
+    </linearGradient>
+    <linearGradient id="ytSubGoldGrad" x1="5" y1="13" x2="19" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde047" />
+      <stop offset="100%" stop-color="#f59e0b" />
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#ytSubToggleBg)" />
-  <rect x="4.5" y="6.2" width="15" height="3.1" rx="0.8" fill="#ffffff" />
-  <rect x="4.5" y="11.2" width="10.2" height="2.8" rx="0.7" fill="#fde047" />
-  <rect x="16.1" y="11.2" width="3.4" height="2.8" rx="0.7" fill="#fde047" />
-  <rect x="4.5" y="15.8" width="12.6" height="2.4" rx="0.7" fill="#ffffff" />
+  <rect class="frame" x="2.25" y="4.25" width="19.5" height="15.5" rx="3.75" />
+  <rect class="bar-orig" x="5.5" y="8.35" width="13" height="2.4" rx="1.2" />
+  <rect class="bar-trans" x="5.5" y="13.25" width="8.4" height="2.4" rx="1.2" />
+  <rect class="bar-trans" x="15.1" y="13.25" width="3.4" height="2.4" rx="1.2" />
+  <g class="off-slash">
+    <line class="slash-casing" x1="4.4" y1="19.6" x2="19.6" y2="4.4" />
+    <line class="slash-line" x1="4.4" y1="19.6" x2="19.6" y2="4.4" />
+  </g>
 </svg>`;
 
 /**
  * Find the direct child of `.ytp-left-controls` that our toggle should sit immediately after:
  * prefers `.ytp-chapter-container` (e.g. "Intro >"), then `.ytp-time-display`, else null (append).
  */
-export function findLeftControlsAnchorChild(leftControls: ParentNode & { children: ArrayLike<Element> }): Element | null {
+export function findLeftControlsAnchorChild(
+  leftControls: ParentNode & { children: ArrayLike<Element> },
+): Element | null {
   let chapterChild: Element | null = null;
   let timeChild: Element | null = null;
 
@@ -206,7 +225,6 @@ export class PlayerControlToggle {
   private readonly host: HTMLSpanElement;
   private readonly shadow: ShadowRoot;
   private readonly buttonEl: HTMLButtonElement;
-  private readonly stateTextEl: HTMLSpanElement;
 
   private enabled = true;
   private watching = false;
@@ -233,9 +251,12 @@ export class PlayerControlToggle {
     this.host.setAttribute(PLAYER_TOGGLE_ATTR, '1');
     this.host.style.display = 'inline-flex';
     this.host.style.alignItems = 'center';
-    this.host.style.verticalAlign = 'middle';
+    this.host.style.justifyContent = 'center';
+    this.host.style.verticalAlign = 'top';
+    this.host.style.width = '48px';
     this.host.style.height = '100%';
-    this.host.style.marginLeft = '8px';
+    this.host.style.minHeight = '48px';
+    this.host.style.marginLeft = '2px';
     this.host.style.flexShrink = '0';
     this.host.style.position = 'relative';
     this.host.style.zIndex = '2';
@@ -250,27 +271,7 @@ export class PlayerControlToggle {
     this.buttonEl.type = 'button';
     this.buttonEl.className = 'toggle-btn is-on';
     this.buttonEl.setAttribute('aria-pressed', 'true');
-
-    const iconWrap = this.doc.createElement('span');
-    iconWrap.className = 'brand-icon';
-    iconWrap.innerHTML = BRAND_ICON_SVG;
-
-    const labelEl = this.doc.createElement('span');
-    labelEl.className = 'label';
-    labelEl.textContent = '双语';
-
-    const statePill = this.doc.createElement('span');
-    statePill.className = 'state-pill';
-
-    const stateDot = this.doc.createElement('span');
-    stateDot.className = 'state-dot';
-
-    this.stateTextEl = this.doc.createElement('span');
-    this.stateTextEl.className = 'state-text';
-    this.stateTextEl.textContent = 'ON';
-
-    statePill.append(stateDot, this.stateTextEl);
-    this.buttonEl.append(iconWrap, labelEl, statePill);
+    this.buttonEl.innerHTML = TOGGLE_ICON_SVG;
     this.shadow.appendChild(this.buttonEl);
 
     const stopPlayerBubble = (e: Event) => {
@@ -359,10 +360,7 @@ export class PlayerControlToggle {
     this.buttonEl.classList.toggle('is-on', this.enabled);
     this.buttonEl.classList.toggle('is-off', !this.enabled);
     this.buttonEl.setAttribute('aria-pressed', String(this.enabled));
-    this.stateTextEl.textContent = this.enabled ? 'ON' : 'OFF';
-    const label = this.enabled
-      ? '双语字幕插件：已开启（点击关闭）'
-      : '双语字幕插件：已关闭（点击开启）';
+    const label = this.enabled ? PLAYER_TOGGLE_LABEL_ON : PLAYER_TOGGLE_LABEL_OFF;
     this.buttonEl.title = label;
     this.buttonEl.setAttribute('aria-label', label);
   }
