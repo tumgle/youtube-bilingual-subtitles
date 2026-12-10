@@ -2,6 +2,7 @@
   "name": "youtube-subtitle-extension",
   "version": "1.0.0",
   "description": "YouTube 双语字幕侧栏与即点查词浏览器扩展 (MV3)",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {

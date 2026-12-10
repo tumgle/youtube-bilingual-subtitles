@@ -45,14 +45,14 @@
 2. 开启右上角的 **开发者模式（Developer mode）**。
 3. 点击 **加载已解压的扩展程序（Load unpacked）**，选择本项目的 `dist/` 目录：
    ```text
-   /Users/ge/youtube-subtitle-extension/dist
+   <项目目录>/dist
    ```
 4. 打开任意带字幕的 YouTube 视频页（`https://www.youtube.com/watch?v=...`），右侧推荐栏顶部即可看到 **双语字幕** 面板。
 
 ### 从源码重新构建与测试
 
 ```bash
-cd /Users/ge/youtube-subtitle-extension
+cd <项目目录>
 npm install
 npm run typecheck
 npm test
@@ -133,6 +133,8 @@ youtube-subtitle-extension/
 │   └── vocab/                     # 生词本独立页面（vocab.html）
 ├── tests/                         # Vitest 本地单元与集成测试（15 个测试文件，85 项测试）
 ├── dist/                          # 可直接加载到 chrome://extensions 的打包产物
+├── LICENSE                        # MIT 许可证
+├── THIRD_PARTY_NOTICES.md         # 第三方开源数据（ECDICT）版权与许可说明
 ├── README.md
 ├── VERIFICATION.md                # v1 / v2 验收标准逐条测试结果
 └── MANUAL_TEST.md                 # 人工测试操作清单
@@ -155,3 +157,10 @@ youtube-subtitle-extension/
    - 内置离线词典为 ECDICT 英译中常用词子集（27,891 词条 + 常见动词短语），仅覆盖英文查中文。生僻词、专有名词或非英语词汇建议使用 Chrome 翻译或配置大模型查询。
 5. **第二版范围外功能**：
    - 不包含听力遮挡练习模式、按词频难度标注单词、字幕文件导出、Netflix 等其他网站支持、Firefox 适配与移动端支持。
+
+---
+
+## 许可证
+
+- 本项目源码采用 [MIT 许可证](./LICENSE) 开源。
+- 内置离线词典数据（`public/assets/ecdict-common.json`）筛选自开源英汉词典项目 [ECDICT](https://github.com/skywind3000/ECDICT)（MIT 许可证），详细来源与许可证原文请见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

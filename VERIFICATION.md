@@ -45,4 +45,4 @@
 - 结果：
   - `tsc --noEmit`：通过（0 错误）
   - `vitest run`：**14 个测试文件、72 项测试全部通过**
-  - `node scripts/build.mjs`：通过，生成可直接加载的 `/Users/ge/youtube-subtitle-extension/dist`（含 `manifest.json`、`options.html`、`popup.html`、`vocab.html` 与 `assets/`）
+  - `node scripts/build.mjs`：通过，生成可直接加载的项目目录下 `dist/`（含 `manifest.json`、`options.html`、`popup.html`、`vocab.html` 与 `assets/`）

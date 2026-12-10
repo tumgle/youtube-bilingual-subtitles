@@ -5,7 +5,7 @@
 ## 准备步骤
 
 1. 打开 `chrome://extensions`，开启右上角 **开发者模式**。
-2. 点击 **加载已解压的扩展程序**（或对已安装的扩展点击 **刷新** 按钮），选择 `/Users/ge/youtube-subtitle-extension/dist`。
+2. 点击 **加载已解压的扩展程序**（或对已安装的扩展点击 **刷新** 按钮），选择项目目录下的 `dist/`。
 3. 准备 3 个 YouTube 视频链接：
    - 人工英文字幕视频（如 TED 演讲或 `https://www.youtube.com/watch?v=M7lc1UVf-VE`）
    - 仅有自动生成英文字幕（ASR）的视频

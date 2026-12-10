@@ -145,6 +145,16 @@ async function main() {
   console.log('[build] Copying public assets...');
   copyDir(publicDir, distDir);
 
+  // 6. Copy LICENSE and THIRD_PARTY_NOTICES.md into dist/
+  console.log('[build] Copying LICENSE and THIRD_PARTY_NOTICES.md...');
+  for (const noticeFile of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
+    const srcPath = path.join(rootDir, noticeFile);
+    if (!fs.existsSync(srcPath)) {
+      throw new Error(`Missing required notice file: ${noticeFile}`);
+    }
+    fs.copyFileSync(srcPath, path.join(distDir, noticeFile));
+  }
+
   console.log('[build] Done! Unpacked extension is ready at:', distDir);
 }
 
