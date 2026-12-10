@@ -80,5 +80,6 @@ export const CONTENT_LOOKUP_TIMEOUT_MS = 20_000;
 export const MANUAL_SCROLL_PAUSE_MS = 3000;
 export const HOVER_LOOKUP_DELAY_MS = 350;
 export const HOVER_CLOSE_GRACE_MS = 300;
+export const SENTENCE_HOVER_DELAY_MS = 400;
 export const TIMEDTEXT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const TIMEDTEXT_CACHE_MAX_ENTRIES = 300;

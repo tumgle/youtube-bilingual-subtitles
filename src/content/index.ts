@@ -41,11 +41,13 @@ import {
 } from './chrome-translator';
 import { HoverLookupController } from './hover-controller';
 import { findStrictSentenceAtTime, VideoSubtitleOverlay } from './overlay';
-import { SubtitlePanel, type WordHoverMeta } from './panel';
+import { SubtitlePanel, type RowHoverMeta, type WordHoverMeta } from './panel';
 import { mapKeyToPlaybackAction, PlaybackController } from './playback-controller';
 import { PlayerControlToggle } from './player-toggle';
 import { LookupPopover } from './popover';
-import { createTranslationProvider } from './providers';
+import { createTranslationProvider, translateSingleSentence } from './providers';
+import { SentenceHoverController } from './sentence-hover-controller';
+import { SentenceTranslationTooltip } from './sentence-tooltip';
 
 class YouTubeSubtitleController {
   private settings: SyncSettings = { ...DEFAULT_SYNC_SETTINGS };
@@ -53,7 +55,9 @@ class YouTubeSubtitleController {
   private overlay: VideoSubtitleOverlay;
   private playerToggle: PlayerControlToggle;
   private popover: LookupPopover;
+  private sentenceTooltip: SentenceTranslationTooltip;
   private hoverController: HoverLookupController<WordHoverMeta>;
+  private sentenceHoverController: SentenceHoverController<RowHoverMeta>;
   private playbackController: PlaybackController;
   private chromeTranslator = new ChromeTranslatorManager();
   private chromeSupported: boolean | null = null;
@@ -71,6 +75,7 @@ class YouTubeSubtitleController {
 
   private loadAbort: AbortController | null = null;
   private translateAbort: AbortController | null = null;
+  private singleTranslateAbort: AbortController | null = null;
   private activeLookupRequestId: string | null = null;
   private activeLookupAbort: AbortController | null = null;
   private activeLookupSentence: Sentence | null = null;
@@ -106,8 +111,18 @@ class YouTubeSubtitleController {
         this.handleLookupTerm(term, sentence, rect, trigger),
       onWordHoverEnter: (meta) => this.hoverController.onWordEnter({ key: meta.key, meta }),
       onWordHoverLeave: (key) => this.hoverController.onWordLeave(key),
-      onDragStateChange: (dragging) => this.hoverController.setDragging(dragging),
-      onWordClickOrPin: () => this.hoverController.onClickOrPin(),
+      onRowHoverEnter: (meta) =>
+        this.sentenceHoverController.onRowEnter({ sentenceId: meta.sentence.id, meta }),
+      onRowHoverLeave: (sentenceId) => this.sentenceHoverController.onRowLeave(sentenceId),
+      onListScroll: () => this.sentenceHoverController.onModeOrContextReset(),
+      onDragStateChange: (dragging) => {
+        this.hoverController.setDragging(dragging);
+        this.sentenceHoverController.setDragging(dragging);
+      },
+      onWordClickOrPin: () => {
+        this.hoverController.onClickOrPin();
+        this.sentenceHoverController.onLookupPopoverOpened();
+      },
     });
 
     this.popover = new LookupPopover({
@@ -118,6 +133,8 @@ class YouTubeSubtitleController {
       onPointerEnter: () => this.hoverController.onPopoverEnter(),
       onPointerLeave: () => this.hoverController.onPopoverLeave(),
     });
+
+    this.sentenceTooltip = new SentenceTranslationTooltip();
 
     this.overlay = new VideoSubtitleOverlay({
       onLookupTerm: (term, sentence, rect, trigger) =>
@@ -151,6 +168,15 @@ class YouTubeSubtitleController {
       },
       onCancelLookup: () => this.cancelLookup(),
       onCloseHoverPopover: () => this.popover.close(false),
+    });
+
+    this.sentenceHoverController = new SentenceHoverController<RowHoverMeta>({
+      isActiveMode: () => this.settings.extensionEnabled && this.settings.displayMode === 'original',
+      isLookupPopoverOpen: () => this.popover.isOpen(),
+      onTriggerSentence: (target) => {
+        void this.handleSentenceHoverTranslate(target.meta);
+      },
+      onCancelAndHide: () => this.cancelSingleSentenceTranslationAndHide(),
     });
 
     this.playbackController = new PlaybackController({
@@ -243,6 +269,17 @@ class YouTubeSubtitleController {
         }
 
         const isCurrentAsr = this.currentTrack?.kind === 'asr';
+        const translationParamsChanged =
+          prev.targetLang !== this.settings.targetLang ||
+          (!isCurrentAsr && prev.translationSource !== this.settings.translationSource) ||
+          (isCurrentAsr && prev.asrTranslationSource !== this.settings.asrTranslationSource);
+        if (translationParamsChanged || prev.displayMode !== this.settings.displayMode) {
+          this.resetSentenceHover();
+        }
+        if (translationParamsChanged) {
+          this.translationsById = {};
+        }
+
         const segChanged =
           !isCurrentAsr &&
           (prev.translationSource === 'youtube') !== (this.settings.translationSource === 'youtube');
@@ -251,9 +288,7 @@ class YouTubeSubtitleController {
         }
 
         const translationSettingsChanged =
-          prev.targetLang !== this.settings.targetLang ||
-          (!isCurrentAsr && prev.translationSource !== this.settings.translationSource) ||
-          (isCurrentAsr && prev.asrTranslationSource !== this.settings.asrTranslationSource) ||
+          translationParamsChanged ||
           (prev.displayMode === 'original' && this.settings.displayMode === 'bilingual');
         if (isCurrentAsr && prev.asrTranslationSource !== this.settings.asrTranslationSource && this.sentences.length === 0) {
           void this.resolveTranslationForTrack(this.currentTrack).then((res) => {
@@ -302,6 +337,8 @@ class YouTubeSubtitleController {
     // Re-mount popover, control bar toggle, and overlay on fullscreen or YouTube player refresh
     document.addEventListener('fullscreenchange', () => {
       this.popover.mount();
+      this.sentenceTooltip.mount();
+      this.resetSentenceHover();
       if (this.currentVideoId) {
         this.playerToggle.ensureMounted();
         if (this.settings.extensionEnabled) {
@@ -402,6 +439,7 @@ class YouTubeSubtitleController {
     this.loadAbort?.abort();
     this.loadAbort = null;
     this.cancelTranslation();
+    this.resetSentenceHover();
     this.cancelLookup();
     this.hoverController.reset();
     void this.chromeTranslator.destroy();
@@ -669,6 +707,7 @@ class YouTubeSubtitleController {
   private resegmentAndRenderFromRaw(): void {
     if (!this.currentRawJson3 || !this.currentTrack) return;
     this.popover.close(false);
+    this.resetSentenceHover();
     const sentences = segmentSubtitles(
       this.currentRawJson3,
       this.currentTrack.languageCode,
@@ -1042,6 +1081,7 @@ class YouTubeSubtitleController {
 
   private async handleModeChange(mode: DisplayMode): Promise<void> {
     if (this.settings.displayMode === mode) return;
+    this.resetSentenceHover();
     this.settings = await saveSyncSettings({ displayMode: mode });
     this.panel.setDisplayMode(mode);
     this.applyOverlaySettings();
@@ -1057,6 +1097,8 @@ class YouTubeSubtitleController {
 
   private async handleTargetLangChange(targetLang: string): Promise<void> {
     if (this.settings.targetLang === targetLang) return;
+    this.resetSentenceHover();
+    this.translationsById = {};
     const isChrome =
       this.currentResolution?.effectiveSource === 'chrome' ||
       (this.currentTrack?.kind !== 'asr' && this.settings.translationSource === 'chrome');
@@ -1080,6 +1122,8 @@ class YouTubeSubtitleController {
       ) {
         return;
       }
+      this.resetSentenceHover();
+      this.translationsById = {};
       const prevEffective = this.currentResolution?.effectiveSource;
       this.settings = { ...this.settings, asrTranslationSource: translationSource };
       // Persist ASR choice separately so the manual track's translationSource is never overwritten
@@ -1100,6 +1144,8 @@ class YouTubeSubtitleController {
     }
 
     if (this.settings.translationSource === translationSource) return;
+    this.resetSentenceHover();
+    this.translationsById = {};
     const prevSource = this.settings.translationSource;
     this.settings = { ...this.settings, translationSource };
     this.panel.applySettings(this.settings);
@@ -1125,6 +1171,7 @@ class YouTubeSubtitleController {
   private async handleTrackChange(vssId: string): Promise<void> {
     const track = this.tracks.find((t) => t.vssId === vssId);
     if (!track || !this.currentVideoId) return;
+    this.resetSentenceHover();
     if (
       this.settings.translationSource === 'chrome' ||
       this.currentResolution?.effectiveSource === 'chrome'
@@ -1150,6 +1197,109 @@ class YouTubeSubtitleController {
     sendBgMessage({ type: 'OPEN_OPTIONS' }).catch(() => {});
   }
 
+  private cancelSingleSentenceTranslationAndHide(): void {
+    if (this.singleTranslateAbort) {
+      this.singleTranslateAbort.abort();
+      this.singleTranslateAbort = null;
+    }
+    this.sentenceTooltip.hide();
+  }
+
+  private resetSentenceHover(): void {
+    this.sentenceHoverController.onModeOrContextReset();
+    this.cancelSingleSentenceTranslationAndHide();
+  }
+
+  private async handleSentenceHoverTranslate(meta: RowHoverMeta): Promise<void> {
+    this.cancelSingleSentenceTranslationAndHide();
+
+    if (
+      !this.settings.extensionEnabled ||
+      this.settings.displayMode !== 'original' ||
+      this.popover.isOpen()
+    ) {
+      return;
+    }
+
+    const videoId = this.currentVideoId;
+    const track = this.currentTrack;
+    if (!videoId || !track) return;
+
+    const sentence = meta.sentence;
+    const inMemory = this.translationsById[sentence.id]?.trim();
+    if (inMemory) {
+      this.sentenceTooltip.showTranslation(inMemory, meta.getRowRect(), meta.getPanelRect());
+      return;
+    }
+
+    const abort = new AbortController();
+    this.singleTranslateAbort = abort;
+
+    const isStillValid = (): boolean =>
+      !abort.signal.aborted &&
+      this.singleTranslateAbort === abort &&
+      this.settings.extensionEnabled &&
+      this.settings.displayMode === 'original' &&
+      !this.popover.isOpen() &&
+      this.currentVideoId === videoId &&
+      this.currentTrack === track;
+
+    try {
+      const resolution = await this.resolveTranslationForTrack(track);
+      if (!isStillValid()) return;
+
+      this.currentResolution = resolution;
+      if (!resolution.effectiveSource) {
+        this.sentenceTooltip.showError(
+          resolution.notice || '当前不支持 Chrome 翻译且未配置大模型',
+          meta.getRowRect(),
+          meta.getPanelRect(),
+        );
+        return;
+      }
+
+      const res = await translateSingleSentence({
+        source: resolution.effectiveSource,
+        videoId,
+        track,
+        sentence,
+        allSentences: this.sentences,
+        targetLang: this.settings.targetLang,
+        signal: abort.signal,
+        chromeManager: this.chromeTranslator,
+        onCacheMiss: () => {
+          if (isStillValid()) {
+            this.sentenceTooltip.showLoading(meta.getRowRect(), meta.getPanelRect());
+          }
+        },
+      });
+      if (!isStillValid()) return;
+
+      if (res.allTranslations) {
+        Object.assign(this.translationsById, res.allTranslations);
+        this.panel.applyTranslations(res.allTranslations);
+      } else if (res.translation) {
+        this.translationsById[sentence.id] = res.translation;
+        this.panel.applyTranslations({ [sentence.id]: res.translation });
+      }
+
+      this.sentenceTooltip.showTranslation(res.translation, meta.getRowRect(), meta.getPanelRect());
+    } catch (err) {
+      if (!isStillValid()) return;
+      const errObj = err as Error & { code?: string };
+      if (errObj.code === 'ABORTED') return;
+      this.sentenceTooltip.showError(
+        formatShortSentenceHoverError(err),
+        meta.getRowRect(),
+        meta.getPanelRect(),
+      );
+    } finally {
+      if (this.singleTranslateAbort === abort) {
+        this.singleTranslateAbort = null;
+      }
+    }
+  }
+
   private cancelLookup(): void {
     if (this.activeLookupAbort) {
       this.activeLookupAbort.abort();
@@ -1170,6 +1320,8 @@ class YouTubeSubtitleController {
     anchorRect: DOMRect,
     trigger: LookupTrigger,
   ): Promise<void> {
+    this.sentenceHoverController.onLookupPopoverOpened();
+    this.cancelSingleSentenceTranslationAndHide();
     this.cancelLookup();
 
     const requestId = `lk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -1310,6 +1462,8 @@ class YouTubeSubtitleController {
   }
 
   private handlePopoverOpen(trigger: LookupTrigger): void {
+    this.sentenceHoverController.onLookupPopoverOpened();
+    this.cancelSingleSentenceTranslationAndHide();
     // Only click/phrase lookups pause video; hover popovers never pause playback
     if (trigger !== 'click') return;
     this.attachVideoElement();
@@ -1333,3 +1487,17 @@ class YouTubeSubtitleController {
 
 const controller = new YouTubeSubtitleController();
 void controller.init();
+
+function formatShortSentenceHoverError(err: unknown): string {
+  if (err instanceof ChromeTranslatorError) {
+    if (err.code === 'NEEDS_DOWNLOAD') {
+      return 'Chrome 翻译模型未下载，请切至双语模式下载';
+    }
+    if (err.code === 'UNAVAILABLE') {
+      return 'Chrome 翻译不支持当前语言对';
+    }
+    return err.message || 'Chrome 翻译失败';
+  }
+  const msg = err instanceof Error ? err.message.trim() : '';
+  return msg || '翻译失败';
+}

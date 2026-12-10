@@ -539,3 +539,239 @@ export function createTranslationProvider(
   }
   return new YouTubeTranslationProvider();
 }
+
+export interface SingleSentenceTranslateParams {
+  source: TranslationSource;
+  videoId: string;
+  track: CaptionTrack;
+  sentence: Sentence;
+  allSentences: Sentence[];
+  targetLang: string;
+  signal: AbortSignal;
+  chromeManager?: ChromeTranslatorManager;
+  /** Invoked only when cache misses and an actual translation request is about to start. */
+  onCacheMiss?: () => void;
+}
+
+export interface SingleSentenceTranslateResult {
+  translation: string;
+  fromCache: boolean;
+  /** Populated for YouTube auto-translate tracks so aligned rows can also be reused in memory. */
+  allTranslations?: Record<string, string>;
+}
+
+/**
+ * Translate a single hovered sentence using the active effective source (`llm`, `chrome`, or `youtube`).
+ * Checks existing translation/timedtext cache first; on miss, translates only this sentence (or fetches
+ * cached YouTube tlang track) and persists to the same cache key so switching to bilingual mode reuses it.
+ */
+export async function translateSingleSentence(
+  params: SingleSentenceTranslateParams,
+): Promise<SingleSentenceTranslateResult> {
+  const {
+    source,
+    videoId,
+    track,
+    sentence,
+    allSentences,
+    targetLang,
+    signal,
+    chromeManager,
+    onCacheMiss,
+  } = params;
+
+  if (signal.aborted) {
+    return { translation: '', fromCache: false };
+  }
+
+  if (source === 'llm') {
+    if (normalizeLangForCompare(track.languageCode) === normalizeLangForCompare(targetLang)) {
+      return { translation: sentence.text, fromCache: true };
+    }
+
+    const config = await getLlmConfig();
+    if (!isLlmConfigured(config)) {
+      throw Object.assign(new Error('尚未配置大模型接口'), { code: 'NOT_CONFIGURED' });
+    }
+    if (signal.aborted) return { translation: '', fromCache: false };
+
+    const trackKey = `${track.languageCode}_${track.kind || 'manual'}_${track.vssId}`;
+    const cacheKey = buildTranslationCacheKey(videoId, trackKey, targetLang, config.model.trim());
+
+    try {
+      const cached = await sendBgMessage<Record<string, string>>({
+        type: 'GET_TRANSLATION_CACHE',
+        cacheKey,
+      });
+      if (signal.aborted) return { translation: '', fromCache: false };
+      const hit = cached?.[sentence.id]?.trim();
+      if (hit) {
+        return { translation: hit, fromCache: true };
+      }
+    } catch {
+      // ignore cache read error and proceed
+    }
+    if (signal.aborted) return { translation: '', fromCache: false };
+
+    onCacheMiss?.();
+
+    const idx = allSentences.findIndex((s) => s.id === sentence.id);
+    const contextBefore =
+      idx > 0 ? allSentences.slice(Math.max(0, idx - LLM_CONTEXT_BEFORE), idx).map((s) => s.text) : [];
+    const contextAfter =
+      idx >= 0
+        ? allSentences.slice(idx + 1, Math.min(allSentences.length, idx + 1 + LLM_CONTEXT_AFTER)).map((s) => s.text)
+        : [];
+
+    const requestId = `tr_hover_${videoId}_${sentence.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    let inFlight = true;
+    const onAbort = () => {
+      if (!inFlight) return;
+      inFlight = false;
+      sendBgMessage({
+        type: 'CANCEL_REQUESTS',
+        requestIds: [requestId],
+      }).catch(() => {});
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const translated = await sendBgMessage<Record<string, string>>({
+        type: 'LLM_TRANSLATE_BATCH',
+        requestId,
+        cacheKey,
+        targetLang,
+        targetLangName: getTargetLanguageName(targetLang),
+        items: [{ id: sentence.id, text: sentence.text }],
+        contextBefore,
+        contextAfter,
+      });
+      inFlight = false;
+      if (signal.aborted) return { translation: '', fromCache: false };
+      const text = (translated?.[sentence.id] || '').trim();
+      if (!text) {
+        throw new Error('翻译返回为空');
+      }
+      return { translation: text, fromCache: false };
+    } finally {
+      inFlight = false;
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  if (source === 'chrome') {
+    const srcLang = mapChromeSourceLang(track.languageCode);
+    const tgtLang = mapChromeTargetLang(targetLang);
+    if (srcLang === tgtLang) {
+      return { translation: sentence.text, fromCache: true };
+    }
+
+    const trackKey = `${track.languageCode}_${track.kind || 'manual'}_${track.vssId}`;
+    const cacheKey = buildTranslationCacheKey(videoId, trackKey, targetLang, 'chrome');
+
+    try {
+      const cached = await sendBgMessage<Record<string, string>>({
+        type: 'GET_TRANSLATION_CACHE',
+        cacheKey,
+      });
+      if (signal.aborted) return { translation: '', fromCache: false };
+      const hit = cached?.[sentence.id]?.trim();
+      if (hit) {
+        return { translation: hit, fromCache: true };
+      }
+    } catch {
+      // ignore cache read error and proceed
+    }
+    if (signal.aborted) return { translation: '', fromCache: false };
+
+    onCacheMiss?.();
+
+    const manager = chromeManager ?? new ChromeTranslatorManager();
+    await manager.ensureReady({
+      sourceLanguage: srcLang,
+      targetLanguage: tgtLang,
+      allowDownload: false,
+      signal,
+    });
+    if (signal.aborted) return { translation: '', fromCache: false };
+
+    const translated = (await manager.translate(sentence.text, signal)).trim();
+    if (signal.aborted) return { translation: '', fromCache: false };
+    if (!translated) {
+      throw new Error('翻译返回为空');
+    }
+
+    try {
+      await sendBgMessage({
+        type: 'SET_TRANSLATION_CACHE',
+        cacheKey,
+        translations: { [sentence.id]: translated },
+      });
+    } catch {
+      // ignore cache write failure
+    }
+
+    return { translation: translated, fromCache: false };
+  }
+
+  // YouTube auto-translate
+  if (normalizeLangForCompare(track.languageCode) === normalizeLangForCompare(targetLang)) {
+    return { translation: sentence.text, fromCache: true };
+  }
+  if (!track.isTranslatable) {
+    throw new Error('当前字幕轨不支持 YouTube 自动翻译');
+  }
+
+  const ttCacheKey = buildTimedtextCacheKey(videoId, track.vssId, targetLang);
+  let translatedJson3: Json3Response | null = null;
+  try {
+    const cached = await sendBgMessage<Json3Response | null>({
+      type: 'GET_TIMEDTEXT_CACHE',
+      cacheKey: ttCacheKey,
+    });
+    if (cached && Array.isArray(cached.events) && cached.events.length > 0) {
+      translatedJson3 = cached;
+    }
+  } catch {
+    // ignore cache read error
+  }
+  if (signal.aborted) return { translation: '', fromCache: false };
+
+  const fromCache = Boolean(translatedJson3);
+  if (!translatedJson3) {
+    onCacheMiss?.();
+    try {
+      translatedJson3 = await fetchTimedtextJson3({
+        videoId,
+        baseUrl: track.baseUrl,
+        lang: track.languageCode,
+        kind: track.kind,
+        name: track.name,
+        tlang: targetLang,
+      });
+      if (translatedJson3 && Array.isArray(translatedJson3.events) && translatedJson3.events.length > 0) {
+        sendBgMessage({
+          type: 'SET_TIMEDTEXT_CACHE',
+          cacheKey: ttCacheKey,
+          data: translatedJson3,
+        }).catch(() => {});
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (rawMsg.startsWith('RATE_LIMIT:')) {
+        throw new Error(rawMsg.slice('RATE_LIMIT:'.length));
+      }
+      throw new Error('YouTube 自动翻译失败');
+    }
+  }
+  if (signal.aborted) return { translation: '', fromCache: false };
+
+  const targetSentences = allSentences.length > 0 ? allSentences : [sentence];
+  const aligned = alignTranslatedJson3(translatedJson3, targetSentences, targetLang);
+  const text = (aligned[sentence.id] || '').trim();
+  if (!text) {
+    throw new Error('该句暂无译文');
+  }
+
+  return { translation: text, fromCache, allTranslations: aligned };
+}

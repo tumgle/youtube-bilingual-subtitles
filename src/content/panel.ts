@@ -22,6 +22,12 @@ export interface WordHoverMeta {
   getAnchorRect: () => DOMRect;
 }
 
+export interface RowHoverMeta {
+  sentence: Sentence;
+  getRowRect: () => DOMRect;
+  getPanelRect: () => DOMRect;
+}
+
 export interface PanelCallbacks {
   onModeChange: (mode: DisplayMode) => void;
   onTargetLangChange: (lang: string) => void;
@@ -45,6 +51,9 @@ export interface PanelCallbacks {
   ) => void;
   onWordHoverEnter: (meta: WordHoverMeta) => void;
   onWordHoverLeave: (key: string) => void;
+  onRowHoverEnter?: (meta: RowHoverMeta) => void;
+  onRowHoverLeave?: (sentenceId: string) => void;
+  onListScroll?: () => void;
   onDragStateChange: (dragging: boolean) => void;
   onWordClickOrPin: () => void;
 }
@@ -302,9 +311,13 @@ export class SubtitlePanel {
     this.listEl.addEventListener('wheel', onUserScrollIntent, { passive: true });
     this.listEl.addEventListener('touchstart', onUserScrollIntent, { passive: true });
     this.listEl.addEventListener('scroll', () => {
+      this.callbacks.onListScroll?.();
       if (!this.programmaticScroll) {
         this.pauseAutoScroll();
       }
+    });
+    this.listEl.addEventListener('pointerleave', () => {
+      this.callbacks.onListScroll?.();
     });
 
     this.handleWindowPointerUp = () => {
@@ -618,6 +631,18 @@ export class SubtitlePanel {
 
       contentEl.append(origEl, transEl);
       rowEl.append(tsEl, contentEl);
+
+      rowEl.addEventListener('pointerenter', () => {
+        this.callbacks.onRowHoverEnter?.({
+          sentence,
+          getRowRect: () => rowEl.getBoundingClientRect(),
+          getPanelRect: () => this.panelEl.getBoundingClientRect(),
+        });
+      });
+
+      rowEl.addEventListener('pointerleave', () => {
+        this.callbacks.onRowHoverLeave?.(sentence.id);
+      });
 
       rowEl.addEventListener('click', () => {
         if (Date.now() < this.suppressRowClickUntil) return;
