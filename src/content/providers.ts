@@ -155,10 +155,11 @@ export class LlmTranslationProvider implements TranslationProvider {
     const cacheKey = buildTranslationCacheKey(videoId, trackKey, targetLang, config.model.trim());
 
     // 1. Load existing translations from IndexedDB cache first
-    const cached = await sendBgMessage<Record<string, string>>({
-      type: 'GET_TRANSLATION_CACHE',
-      cacheKey,
-    });
+    const cached =
+      (await sendBgMessage<Record<string, string>>({
+        type: 'GET_TRANSLATION_CACHE',
+        cacheKey,
+      })) ?? {};
     if (signal.aborted) return {};
 
     const results: Record<string, string> = {};
@@ -302,7 +303,7 @@ export class LlmTranslationProvider implements TranslationProvider {
 
         try {
           const translated = await executeBatch(batch);
-          if (signal.aborted) break;
+          if (signal.aborted || !translated) break;
           consecutiveTimeouts = 0;
 
           for (const [id, text] of Object.entries(translated)) {
@@ -412,10 +413,11 @@ export class ChromeTranslationProvider implements TranslationProvider {
     const cacheKey = buildTranslationCacheKey(videoId, trackKey, targetLang, 'chrome');
 
     // 1. Check IndexedDB cache first (if fully cached, skip model creation & translation completely)
-    const cached = await sendBgMessage<Record<string, string>>({
-      type: 'GET_TRANSLATION_CACHE',
-      cacheKey,
-    });
+    const cached =
+      (await sendBgMessage<Record<string, string>>({
+        type: 'GET_TRANSLATION_CACHE',
+        cacheKey,
+      })) ?? {};
     if (signal.aborted) return {};
 
     const results: Record<string, string> = {};

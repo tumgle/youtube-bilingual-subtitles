@@ -206,6 +206,7 @@ describe('sendBgMessage failsafe timeout', () => {
     vi.useFakeTimers();
     (globalThis as unknown as { chrome: unknown }).chrome = {
       runtime: {
+        id: 'test-ext',
         // Never resolves -> simulates hung service worker
         sendMessage: vi.fn(() => new Promise(() => {})),
       },

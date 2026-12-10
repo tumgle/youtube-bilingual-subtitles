@@ -1,4 +1,9 @@
 import { BRIDGE_CHANNEL } from '../shared/constants';
+import {
+  isExtensionContextInvalidatedError,
+  isExtensionContextValid,
+  notifyExtensionContextInvalidated,
+} from '../shared/extension-context';
 import type {
   BgRequest,
   BgResponse,
@@ -171,34 +176,60 @@ export async function sendBgMessage<T = unknown>(
   msg: BgRequest,
   timeoutMs?: number,
 ): Promise<T> {
-  const sendPromise = chrome.runtime.sendMessage(msg) as Promise<BgResponse | undefined>;
+  if (!isExtensionContextValid()) {
+    notifyExtensionContextInvalidated();
+    return undefined as T;
+  }
+
+  let sendPromise: Promise<BgResponse | undefined>;
+  try {
+    sendPromise = chrome.runtime.sendMessage(msg) as Promise<BgResponse | undefined>;
+  } catch (err) {
+    if (isExtensionContextInvalidatedError(err)) {
+      notifyExtensionContextInvalidated();
+      return undefined as T;
+    }
+    throw err;
+  }
 
   let resp: BgResponse | undefined;
-  if (timeoutMs && timeoutMs > 0) {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      resp = await Promise.race([
-        sendPromise,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            const err = new Error(
-              `请求超时（超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒未响应），请稍后重试`,
-            ) as Error & { code?: string };
-            err.code = 'TIMEOUT';
-            reject(err);
-          }, timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer !== null) {
-        clearTimeout(timer);
+  try {
+    if (timeoutMs && timeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        resp = await Promise.race([
+          sendPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const err = new Error(
+                `请求超时（超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒未响应），请稍后重试`,
+              ) as Error & { code?: string };
+              err.code = 'TIMEOUT';
+              reject(err);
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
       }
+    } else {
+      resp = await sendPromise;
     }
-  } else {
-    resp = await sendPromise;
+  } catch (err) {
+    if (isExtensionContextInvalidatedError(err)) {
+      notifyExtensionContextInvalidated();
+      return undefined as T;
+    }
+    throw err;
   }
 
   if (!resp) {
+    if (!isExtensionContextValid()) {
+      notifyExtensionContextInvalidated();
+      return undefined as T;
+    }
     throw new Error('扩展后台未响应，请尝试刷新页面');
   }
   if (!resp.ok) {

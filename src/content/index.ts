@@ -5,6 +5,11 @@ import {
   LOCAL_LLM_STORAGE_KEY,
   SYNC_STORAGE_KEY,
 } from '../shared/constants';
+import {
+  addSafeStorageChangeListener,
+  isExtensionContextValid,
+  onExtensionContextInvalidated,
+} from '../shared/extension-context';
 import { buildTimedtextCacheKey, buildVocabKey } from '../shared/hash';
 import { findActiveSentenceIndex, segmentSubtitles } from '../shared/segmenter';
 import { getLlmConfig, getSyncSettings, isLlmConfigured, saveSyncSettings } from '../shared/storage';
@@ -85,11 +90,64 @@ class YouTubeSubtitleController {
 
   private videoEl: HTMLVideoElement | null = null;
   private pausedByPopover = false;
+  private contextInvalidated = false;
+  private themeObserver: MutationObserver | null = null;
+  private unsubscribeStorage: (() => void) | null = null;
   private playerResizeObserver: ResizeObserver | null = null;
   private mountRetryTimer: number | null = null;
 
   private readonly onVideoTimeUpdate = () => this.syncPlaybackHighlight(false);
   private readonly onVideoSeeked = () => this.syncPlaybackHighlight(true);
+  private readonly onDocKeyDown = (e: KeyboardEvent) => {
+    if (
+      this.contextInvalidated ||
+      !this.settings.extensionEnabled ||
+      !this.currentVideoId ||
+      this.sentences.length === 0
+    ) {
+      return;
+    }
+    const action = mapKeyToPlaybackAction(e, this.settings.shortcutsEnabled);
+    if (!action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    this.playbackController.handleAction(action);
+  };
+  private readonly onDocVisibilityChange = () => {
+    if (!this.contextInvalidated && !document.hidden && this.currentVideoId) {
+      void this.refreshVocabIndex();
+    }
+  };
+  private readonly onYtNavigateStart = () => {
+    if (this.contextInvalidated) return;
+    if (this.currentVideoId) {
+      this.cleanupCurrentVideo();
+      this.currentVideoId = null;
+    }
+  };
+  private readonly onRouteEvent = () => {
+    if (this.contextInvalidated) return;
+    this.handleRouteChange();
+  };
+  private readonly onFullscreenChange = () => {
+    if (this.contextInvalidated) return;
+    this.popover.mount();
+    this.sentenceTooltip.mount();
+    this.resetSentenceHover();
+    if (this.currentVideoId) {
+      this.playerToggle.ensureMounted();
+      if (this.settings.extensionEnabled) {
+        const player = document.getElementById('movie_player');
+        if (player) this.overlay.mount(player);
+      }
+    }
+  };
+  private readonly onYtPlayerEvent = () => {
+    if (this.contextInvalidated) return;
+    if (this.currentVideoId) {
+      this.playerToggle.ensureMounted();
+    }
+  };
 
   constructor() {
     this.panel = new SubtitlePanel({
@@ -214,7 +272,15 @@ class YouTubeSubtitleController {
   }
 
   async init(): Promise<void> {
+    onExtensionContextInvalidated(() => this.handleExtensionContextInvalidated());
+    if (!isExtensionContextValid()) {
+      this.handleExtensionContextInvalidated();
+      return;
+    }
+
     this.settings = await getSyncSettings();
+    if (this.contextInvalidated) return;
+
     this.playerToggle.setEnabled(this.settings.extensionEnabled);
     this.panel.applySettings(this.settings);
     this.applyOverlaySettings();
@@ -225,16 +291,7 @@ class YouTubeSubtitleController {
     this.syncTheme();
 
     // Global keyboard shortcuts for learning playback control (active only on /watch when enabled)
-    document.addEventListener('keydown', (e: KeyboardEvent) => {
-      if (!this.settings.extensionEnabled || !this.currentVideoId || this.sentences.length === 0) {
-        return;
-      }
-      const action = mapKeyToPlaybackAction(e, this.settings.shortcutsEnabled);
-      if (!action) return;
-      e.preventDefault();
-      e.stopPropagation();
-      this.playbackController.handleAction(action);
-    });
+    document.addEventListener('keydown', this.onDocKeyDown);
 
     // Detect Chrome Built-in Translator API support (ISOLATED or MAIN world)
     void this.ensureChromeSupportDetected();
@@ -245,21 +302,20 @@ class YouTubeSubtitleController {
     this.overlay.setVocabMatcher(vocabMatcher);
     void this.refreshVocabIndex();
 
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && this.currentVideoId) {
-        void this.refreshVocabIndex();
-      }
-    });
+    document.addEventListener('visibilitychange', this.onDocVisibilityChange);
 
     // Observe YouTube dark/light theme changes
-    const themeObserver = new MutationObserver(() => this.syncTheme());
-    themeObserver.observe(document.documentElement, {
+    this.themeObserver = new MutationObserver(() => {
+      if (!this.contextInvalidated) this.syncTheme();
+    });
+    this.themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['dark'],
     });
 
     // Listen for settings changes from options page, popup, or other tabs
-    chrome.storage.onChanged.addListener((changes, areaName) => {
+    this.unsubscribeStorage = addSafeStorageChangeListener((changes, areaName) => {
+      if (this.contextInvalidated) return;
       if (areaName === 'sync' && changes[SYNC_STORAGE_KEY]?.newValue) {
         const prev = this.settings;
         this.settings = {
@@ -309,7 +365,7 @@ class YouTubeSubtitleController {
           (prev.displayMode === 'original' && this.settings.displayMode === 'bilingual');
         if (isCurrentAsr && prev.asrTranslationSource !== this.settings.asrTranslationSource && this.sentences.length === 0) {
           void this.resolveTranslationForTrack(this.currentTrack).then((res) => {
-            if (this.currentTrack?.kind !== 'asr') return;
+            if (this.contextInvalidated || this.currentTrack?.kind !== 'asr') return;
             this.currentResolution = res;
             this.panel.setEffectiveSourceOverride(toEffectiveSourceOverride(res));
           });
@@ -338,45 +394,77 @@ class YouTubeSubtitleController {
     // YouTube SPA navigation listeners:
     // On yt-navigate-start: immediately cancel in-flight translation/lookup requests for the old video
     // On yt-navigate-finish: load the new video once YouTube's player has switched
-    window.addEventListener('yt-navigate-start', () => {
-      if (this.currentVideoId) {
-        this.cleanupCurrentVideo();
-        this.currentVideoId = null;
-      }
-    });
-    window.addEventListener('yt-navigate-finish', () => {
-      this.handleRouteChange();
-    });
-    window.addEventListener('popstate', () => {
-      this.handleRouteChange();
-    });
+    window.addEventListener('yt-navigate-start', this.onYtNavigateStart);
+    window.addEventListener('yt-navigate-finish', this.onRouteEvent);
+    window.addEventListener('popstate', this.onRouteEvent);
 
     // Re-mount popover, control bar toggle, and overlay on fullscreen or YouTube player refresh
-    document.addEventListener('fullscreenchange', () => {
-      this.popover.mount();
-      this.sentenceTooltip.mount();
-      this.resetSentenceHover();
-      if (this.currentVideoId) {
-        this.playerToggle.ensureMounted();
-        if (this.settings.extensionEnabled) {
-          const player = document.getElementById('movie_player');
-          if (player) this.overlay.mount(player);
-        }
-      }
-    });
-    window.addEventListener('yt-page-data-updated', () => {
-      if (this.currentVideoId) {
-        this.playerToggle.ensureMounted();
-      }
-    });
-    window.addEventListener('yt-player-updated', () => {
-      if (this.currentVideoId) {
-        this.playerToggle.ensureMounted();
-      }
-    });
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
+    window.addEventListener('yt-page-data-updated', this.onYtPlayerEvent);
+    window.addEventListener('yt-player-updated', this.onYtPlayerEvent);
 
     // Initial check
     this.handleRouteChange();
+  }
+
+  private handleExtensionContextInvalidated(): void {
+    if (this.contextInvalidated) return;
+    this.contextInvalidated = true;
+
+    // 1. Remove global document/window/storage listeners
+    document.removeEventListener('keydown', this.onDocKeyDown);
+    document.removeEventListener('visibilitychange', this.onDocVisibilityChange);
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange);
+    window.removeEventListener('yt-navigate-start', this.onYtNavigateStart);
+    window.removeEventListener('yt-navigate-finish', this.onRouteEvent);
+    window.removeEventListener('popstate', this.onRouteEvent);
+    window.removeEventListener('yt-page-data-updated', this.onYtPlayerEvent);
+    window.removeEventListener('yt-player-updated', this.onYtPlayerEvent);
+    this.unsubscribeStorage?.();
+    this.unsubscribeStorage = null;
+
+    // 2. Disconnect all MutationObservers / ResizeObservers and stop video playback listeners
+    this.themeObserver?.disconnect();
+    this.themeObserver = null;
+    this.stopObservingPlayer();
+    this.detachVideoElement();
+    this.playbackController.setSentences([]);
+
+    // 3. Cancel in-flight requests and clear timers
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.cancelTranslation();
+    this.resetSentenceHover();
+    this.cancelLookup();
+    this.hoverController.reset();
+    this.popover.close(false);
+    this.pausedByPopover = false;
+    void this.chromeTranslator.destroy();
+    if (this.mountRetryTimer !== null) {
+      window.clearTimeout(this.mountRetryTimer);
+      this.mountRetryTimer = null;
+    }
+
+    // 4. Remove overlay & player toggle so stale observers/CSS never linger; show reload prompt if panel is visible
+    this.overlay.unmount();
+    this.playerToggle.stopWatching();
+    if (this.panel.isMounted()) {
+      this.panel.clearPendingPlaceholders();
+      this.panel.setProgress(null);
+      this.panel.setBanner('warn', '插件已更新，请刷新页面', {
+        label: '刷新',
+        onClick: () => location.reload(),
+      });
+    }
+  }
+
+  private detachVideoElement(): void {
+    if (this.videoEl) {
+      this.videoEl.removeEventListener('timeupdate', this.onVideoTimeUpdate);
+      this.videoEl.removeEventListener('seeked', this.onVideoSeeked);
+      this.videoEl = null;
+    }
+    this.playbackController.attachVideo(null);
   }
 
   private getWatchVideoId(): string | null {
@@ -386,6 +474,7 @@ class YouTubeSubtitleController {
   }
 
   private handleRouteChange(): void {
+    if (this.contextInvalidated) return;
     const videoId = this.getWatchVideoId();
 
     if (!videoId) {
@@ -425,6 +514,7 @@ class YouTubeSubtitleController {
   }
 
   private handleExtensionToggle(nextEnabled: boolean): void {
+    if (this.contextInvalidated) return;
     if (this.settings.extensionEnabled === nextEnabled) return;
     this.settings = { ...this.settings, extensionEnabled: nextEnabled };
     this.playerToggle.setEnabled(nextEnabled);
@@ -577,7 +667,7 @@ class YouTubeSubtitleController {
   }
 
   private async loadVideoSubtitles(videoId: string): Promise<void> {
-    if (!this.settings.extensionEnabled) return;
+    if (this.contextInvalidated || !this.settings.extensionEnabled) return;
     this.loadAbort?.abort();
     const abort = new AbortController();
     this.loadAbort = abort;
@@ -801,7 +891,7 @@ class YouTubeSubtitleController {
     fallbackNotice?: string;
   }): Promise<void> {
     this.cancelTranslation();
-    if (!this.settings.extensionEnabled) return;
+    if (this.contextInvalidated || !this.settings.extensionEnabled) return;
 
     const videoId = this.currentVideoId;
     const track = this.currentTrack;
@@ -1085,21 +1175,26 @@ class YouTubeSubtitleController {
   }
 
   private async handleToggleOverlay(): Promise<void> {
+    if (this.contextInvalidated) return;
     const next = !this.settings.overlayEnabled;
     this.settings = await saveSyncSettings({ overlayEnabled: next });
+    if (this.contextInvalidated) return;
     this.panel.applySettings(this.settings);
     this.applyOverlaySettings();
     this.syncOverlaySentence();
   }
 
   private openVocabPage(): void {
+    if (this.contextInvalidated) return;
     sendBgMessage({ type: 'OPEN_VOCAB_PAGE' }).catch(() => {});
   }
 
   private async handleModeChange(mode: DisplayMode): Promise<void> {
+    if (this.contextInvalidated) return;
     if (this.settings.displayMode === mode) return;
     this.resetSentenceHover();
     this.settings = await saveSyncSettings({ displayMode: mode });
+    if (this.contextInvalidated) return;
     this.panel.setDisplayMode(mode);
     this.applyOverlaySettings();
 
@@ -1113,6 +1208,7 @@ class YouTubeSubtitleController {
   }
 
   private async handleTargetLangChange(targetLang: string): Promise<void> {
+    if (this.contextInvalidated) return;
     if (this.settings.targetLang === targetLang) return;
     this.resetSentenceHover();
     this.translationsById = {};
@@ -1131,6 +1227,7 @@ class YouTubeSubtitleController {
   }
 
   private async handleSourceChange(translationSource: TranslationSource): Promise<void> {
+    if (this.contextInvalidated) return;
     if (this.currentTrack?.kind === 'asr') {
       if (translationSource !== 'chrome' && translationSource !== 'llm') return;
       if (
@@ -1186,6 +1283,7 @@ class YouTubeSubtitleController {
   }
 
   private async handleTrackChange(vssId: string): Promise<void> {
+    if (this.contextInvalidated) return;
     const track = this.tracks.find((t) => t.vssId === vssId);
     if (!track || !this.currentVideoId) return;
     this.resetSentenceHover();
@@ -1207,10 +1305,12 @@ class YouTubeSubtitleController {
   }
 
   private async handleCollapseChange(panelCollapsed: boolean): Promise<void> {
+    if (this.contextInvalidated) return;
     this.settings = await saveSyncSettings({ panelCollapsed });
   }
 
   private openOptionsPage(): void {
+    if (this.contextInvalidated) return;
     sendBgMessage({ type: 'OPEN_OPTIONS' }).catch(() => {});
   }
 
@@ -1231,6 +1331,7 @@ class YouTubeSubtitleController {
     this.cancelSingleSentenceTranslationAndHide();
 
     if (
+      this.contextInvalidated ||
       !this.settings.extensionEnabled ||
       this.settings.displayMode !== 'original' ||
       this.popover.isOpen()
@@ -1337,6 +1438,7 @@ class YouTubeSubtitleController {
     anchorRect: DOMRect,
     trigger: LookupTrigger,
   ): Promise<void> {
+    if (this.contextInvalidated) return;
     this.sentenceHoverController.onLookupPopoverOpened();
     this.cancelSingleSentenceTranslationAndHide();
     this.cancelLookup();
@@ -1382,14 +1484,28 @@ class YouTubeSubtitleController {
         CONTENT_LOOKUP_TIMEOUT_MS,
       );
 
-      if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+      if (
+        this.contextInvalidated ||
+        !result ||
+        this.activeLookupRequestId !== requestId ||
+        lookupAbort.signal.aborted
+      ) {
+        return;
+      }
 
       if (chromeTermPromise) {
         if (!result.notFound) {
           // Offline hit: display immediately, then append "Chrome 翻译：xxx" once ready
           this.popover.showResult(result, anchorRect, isResultSaved(result));
           const chromeText = await chromeTermPromise;
-          if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+          if (
+        this.contextInvalidated ||
+        !result ||
+        this.activeLookupRequestId !== requestId ||
+        lookupAbort.signal.aborted
+      ) {
+        return;
+      }
           this.activeLookupRequestId = null;
           this.activeLookupAbort = null;
           if (chromeText) {
@@ -1401,7 +1517,14 @@ class YouTubeSubtitleController {
 
         // Offline miss: wait for Chrome translation so we don't flash "词典未收录" unnecessarily
         const chromeText = await chromeTermPromise;
-        if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+        if (
+        this.contextInvalidated ||
+        !result ||
+        this.activeLookupRequestId !== requestId ||
+        lookupAbort.signal.aborted
+      ) {
+        return;
+      }
         this.activeLookupRequestId = null;
         this.activeLookupAbort = null;
         const merged = mergeChromeLookupResult(result, chromeText);
@@ -1413,7 +1536,13 @@ class YouTubeSubtitleController {
       this.activeLookupAbort = null;
       this.popover.showResult(result, anchorRect, isResultSaved(result));
     } catch (err) {
-      if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+      if (
+        this.contextInvalidated ||
+        this.activeLookupRequestId !== requestId ||
+        lookupAbort.signal.aborted
+      ) {
+        return;
+      }
       this.activeLookupRequestId = null;
       this.activeLookupAbort = null;
       const errObj = err as Error & { code?: string };
@@ -1430,8 +1559,10 @@ class YouTubeSubtitleController {
   }
 
   private async refreshVocabIndex(): Promise<void> {
+    if (this.contextInvalidated) return;
     try {
       const index = await sendBgMessage<VocabHighlightIndex>({ type: 'VOCAB_GET_INDEX' });
+      if (!index || this.contextInvalidated) return;
       this.savedVocabKeys = new Set(index.keys);
       this.savedVocabWords = new Set(index.words);
       this.panel.refreshVocabHighlights();
@@ -1442,6 +1573,7 @@ class YouTubeSubtitleController {
   }
 
   private async handleToggleSaveVocab(result: LookupResult): Promise<boolean> {
+    if (this.contextInvalidated) return false;
     const sentence = this.activeLookupSentence;
     const videoId = this.currentVideoId || '';
     if (!sentence) return false;

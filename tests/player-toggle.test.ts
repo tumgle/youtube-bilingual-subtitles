@@ -575,6 +575,7 @@ describe('PlayerControlToggle', () => {
     const store: Record<string, unknown> = {};
     const prevChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
     (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext' },
       storage: {
         sync: {
           get: vi.fn(async (key: string) => ({ [key]: store[key] })),

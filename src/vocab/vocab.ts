@@ -1,3 +1,8 @@
+import {
+  isExtensionContextInvalidatedError,
+  isExtensionContextValid,
+  notifyExtensionContextInvalidated,
+} from '../shared/extension-context';
 import { formatTimestamp } from '../shared/segmenter';
 import type { BgRequest, BgResponse, VocabItem } from '../shared/types';
 import {
@@ -8,11 +13,23 @@ import {
 } from '../shared/vocab';
 
 async function sendBg<T>(msg: BgRequest): Promise<T> {
-  const resp = (await chrome.runtime.sendMessage(msg)) as BgResponse;
-  if (!resp || !resp.ok) {
-    throw new Error(resp?.error || '后台请求失败');
+  if (!isExtensionContextValid()) {
+    notifyExtensionContextInvalidated();
+    return undefined as T;
   }
-  return resp.data as T;
+  try {
+    const resp = (await chrome.runtime.sendMessage(msg)) as BgResponse;
+    if (!resp || !resp.ok) {
+      throw new Error(resp?.error || '后台请求失败');
+    }
+    return resp.data as T;
+  } catch (err) {
+    if (isExtensionContextInvalidatedError(err)) {
+      notifyExtensionContextInvalidated();
+      return undefined as T;
+    }
+    throw err;
+  }
 }
 
 function downloadTextFile(filename: string, content: string, mimeType: string): void {
@@ -290,6 +307,10 @@ async function init(): Promise<void> {
   });
 
   openOptionsBtn.addEventListener('click', () => {
+    if (!isExtensionContextValid()) {
+      notifyExtensionContextInvalidated();
+      return;
+    }
     void chrome.runtime.openOptionsPage();
   });
 

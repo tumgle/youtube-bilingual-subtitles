@@ -1,5 +1,12 @@
 import { DEFAULT_SYNC_SETTINGS, SYNC_STORAGE_KEY, TARGET_LANGUAGES } from '../shared/constants';
 import {
+  addSafeStorageChangeListener,
+  isExtensionContextInvalidatedError,
+  isExtensionContextValid,
+  notifyExtensionContextInvalidated,
+  safeGetExtensionUrl,
+} from '../shared/extension-context';
+import {
   extractOriginPattern,
   getLlmConfig,
   getSyncSettings,
@@ -18,11 +25,23 @@ import type {
 } from '../shared/types';
 
 async function sendBg<T>(msg: BgRequest): Promise<T> {
-  const resp = (await chrome.runtime.sendMessage(msg)) as BgResponse;
-  if (!resp || !resp.ok) {
-    throw new Error(resp?.error || '后台请求失败');
+  if (!isExtensionContextValid()) {
+    notifyExtensionContextInvalidated();
+    return undefined as T;
   }
-  return resp.data as T;
+  try {
+    const resp = (await chrome.runtime.sendMessage(msg)) as BgResponse;
+    if (!resp || !resp.ok) {
+      throw new Error(resp?.error || '后台请求失败');
+    }
+    return resp.data as T;
+  } catch (err) {
+    if (isExtensionContextInvalidatedError(err)) {
+      notifyExtensionContextInvalidated();
+      return undefined as T;
+    }
+    throw err;
+  }
 }
 
 function setStatus(el: HTMLElement, text: string, kind: 'ok' | 'error' | 'info' = 'info'): void {
@@ -131,7 +150,7 @@ async function init(): Promise<void> {
     void saveSyncSettings({ overlayBgOpacity: pct / 100 });
   });
 
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+  addSafeStorageChangeListener((changes, areaName) => {
     if (areaName === 'sync' && changes[SYNC_STORAGE_KEY]?.newValue) {
       const next = {
         ...DEFAULT_SYNC_SETTINGS,
@@ -249,7 +268,8 @@ async function init(): Promise<void> {
       await sendBg({ type: 'CLEAR_CACHE' });
       const openVocabBtn = document.getElementById('openVocabBtn') as HTMLButtonElement | null;
   openVocabBtn?.addEventListener('click', () => {
-    void chrome.tabs.create({ url: chrome.runtime.getURL('vocab.html') });
+    const url = safeGetExtensionUrl('vocab.html');
+    if (url) void chrome.tabs.create({ url });
   });
 
   await loadStats();
@@ -267,7 +287,8 @@ async function init(): Promise<void> {
 
   const openVocabBtn = document.getElementById('openVocabBtn') as HTMLButtonElement | null;
   openVocabBtn?.addEventListener('click', () => {
-    void chrome.tabs.create({ url: chrome.runtime.getURL('vocab.html') });
+    const url = safeGetExtensionUrl('vocab.html');
+    if (url) void chrome.tabs.create({ url });
   });
 
   await loadStats();

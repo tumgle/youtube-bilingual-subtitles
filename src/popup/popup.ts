@@ -1,4 +1,10 @@
 import { DEFAULT_SYNC_SETTINGS, SYNC_STORAGE_KEY } from '../shared/constants';
+import {
+  addSafeStorageChangeListener,
+  isExtensionContextValid,
+  notifyExtensionContextInvalidated,
+  safeGetExtensionUrl,
+} from '../shared/extension-context';
 import { getLlmConfig, getSyncSettings, isLlmConfigured, saveSyncSettings } from '../shared/storage';
 import type { SyncSettings } from '../shared/types';
 
@@ -31,7 +37,7 @@ async function init(): Promise<void> {
     void saveSyncSettings({ extensionEnabled: enabled });
   });
 
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+  addSafeStorageChangeListener((changes, areaName) => {
     if (areaName === 'sync' && changes[SYNC_STORAGE_KEY]?.newValue) {
       const next = {
         ...DEFAULT_SYNC_SETTINGS,
@@ -42,10 +48,15 @@ async function init(): Promise<void> {
   });
 
   openVocabBtn.addEventListener('click', () => {
-    void chrome.tabs.create({ url: chrome.runtime.getURL('vocab.html') });
+    const url = safeGetExtensionUrl('vocab.html');
+    if (url) void chrome.tabs.create({ url });
   });
 
   openBtn.addEventListener('click', () => {
+    if (!isExtensionContextValid()) {
+      notifyExtensionContextInvalidated();
+      return;
+    }
     void chrome.runtime.openOptionsPage();
   });
 }

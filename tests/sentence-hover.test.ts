@@ -278,6 +278,7 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
     try {
       // New user (no saved hoverLookup) -> defaults to false
       (globalThis as unknown as { chrome: unknown }).chrome = {
+        runtime: { id: 'test-ext' },
         storage: {
           sync: {
             get: vi.fn(async () => ({})),
@@ -289,6 +290,7 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
 
       // Existing user who already saved hoverLookup=true -> preserved untouched
       (globalThis as unknown as { chrome: unknown }).chrome = {
+        runtime: { id: 'test-ext' },
         storage: {
           sync: {
             get: vi.fn(async (key: string) => ({
