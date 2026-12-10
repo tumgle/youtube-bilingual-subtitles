@@ -1,0 +1,20 @@
+{
+  "name": "youtube-subtitle-extension",
+  "version": "1.0.0",
+  "description": "YouTube 双语字幕侧栏与即点查词浏览器扩展 (MV3)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:dict": "python3 scripts/build_ecdict_subset.py"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/node": "^26.6.11",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.5"
+  }
+}

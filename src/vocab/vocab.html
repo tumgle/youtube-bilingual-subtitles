@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>YouTube 双语字幕 — 生词本</title>
+    <link rel="stylesheet" href="./vocab.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="page-header">
+        <div class="title-row">
+          <h1>生词本 <span id="totalBadge" class="count-badge">0</span></h1>
+          <div class="header-actions">
+            <button type="button" id="exportCsvBtn" class="btn-secondary">导出 CSV（Excel）</button>
+            <button type="button" id="exportTsvBtn" class="btn-secondary">导出 TSV（Anki）</button>
+            <button type="button" id="openOptionsBtn" class="btn-ghost">扩展设置</button>
+          </div>
+        </div>
+        <p class="subtitle">保存在本地 IndexedDB，可在 YouTube 侧栏与视频画面字幕中自动标出已收藏词汇</p>
+      </header>
+
+      <section class="toolbar-card">
+        <input
+          type="search"
+          id="searchInput"
+          class="search-input"
+          placeholder="搜索单词、原形、释义、例句或视频标题..."
+          autocomplete="off"
+        />
+        <label class="select-all-label">
+          <input type="checkbox" id="selectAllCheckbox" />
+          <span>全选</span>
+        </label>
+        <button type="button" id="bulkDeleteBtn" class="btn-danger" disabled>批量删除</button>
+      </section>
+
+      <div id="statusMsg" class="status-msg" role="status" aria-live="polite"></div>
+
+      <section id="vocabList" class="vocab-list"></section>
+    </main>
+
+    <script type="module" src="./vocab.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>YouTube 双语字幕侧栏 — 设置</title>
+    <link rel="stylesheet" href="./options.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div>
+          <h1>YouTube 双语字幕侧栏</h1>
+          <p class="subtitle">设置会自动保存并在已打开的 YouTube 标签页即时生效</p>
+        </div>
+        <button type="button" id="openVocabBtn" class="btn-secondary">★ 打开生词本</button>
+      </header>
+
+      <section class="card">
+        <h2>通用设置</h2>
+        <label class="checkbox-row" style="margin-bottom: 14px;">
+          <input type="checkbox" id="extensionEnabled" />
+          <span>启用双语字幕插件（关闭时隐藏侧栏和视频字幕覆盖层并停止翻译请求，与播放器控制栏开关同步）</span>
+        </label>
+        <div class="field-grid">
+          <label class="field">
+            <span>默认显示模式</span>
+            <select id="displayMode">
+              <option value="bilingual">双语（原文 + 译文）</option>
+              <option value="original">仅原文</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>默认目标语言</span>
+            <select id="targetLang"></select>
+          </label>
+
+          <label class="field">
+            <span>默认翻译来源</span>
+            <select id="translationSource">
+              <option value="youtube">YouTube 自动翻译（免配置）</option>
+              <option value="chrome" id="chromeSourceOpt">Chrome 内置翻译（本地模型，免 Key）</option>
+              <option value="llm">大模型接口（需配置 API Key）</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="pauseOnLookup" />
+          <span>点击查词弹出浮层时自动暂停视频，关闭浮层后恢复播放</span>
+        </label>
+
+        <label class="checkbox-row" style="margin-top: 8px;">
+          <input type="checkbox" id="hoverLookup" />
+          <span>悬停查词（鼠标在单词上停留约 350ms 自动弹出释义，不暂停视频）</span>
+        </label>
+
+        <label class="checkbox-row" style="margin-top: 8px;">
+          <input type="checkbox" id="debugMode" />
+          <span>开发者调试日志（控制台输出字幕获取方式，不含令牌与完整 URL）</span>
+        </label>
+      </section>
+
+      <section class="card">
+        <h2>学习播放控制与快捷键</h2>
+        <label class="checkbox-row" style="margin-bottom: 12px;">
+          <input type="checkbox" id="shortcutsEnabled" />
+          <span>启用播放快捷键（仅在 YouTube 播放页生效，搜索框与评论框内打字时不触发）</span>
+        </label>
+        <div class="shortcut-grid">
+          <div class="shortcut-item"><kbd>A</kbd><span>上一句开头</span></div>
+          <div class="shortcut-item"><kbd>D</kbd><span>下一句开头</span></div>
+          <div class="shortcut-item"><kbd>S</kbd><span>重播当前句</span></div>
+          <div class="shortcut-item"><kbd>R</kbd><span>单句循环开/关</span></div>
+          <div class="shortcut-item"><kbd>Q</kbd><span>每句自动暂停开/关</span></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>画面双语字幕（视频覆盖层）</h2>
+        <label class="checkbox-row" style="margin-bottom: 14px;">
+          <input type="checkbox" id="overlayEnabled" />
+          <span>开启视频底部双语字幕覆盖层（开启时自动隐藏 YouTube 原生字幕，关闭后恢复）</span>
+        </label>
+        <div class="field-grid">
+          <label class="field">
+            <span>字幕字号</span>
+            <select id="overlayFontSize">
+              <option value="small">小</option>
+              <option value="medium">中（默认）</option>
+              <option value="large">大</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>背景不透明度：<strong id="overlayOpacityVal">72%</strong></span>
+            <input type="range" id="overlayBgOpacity" min="0" max="100" step="5" value="72" />
+          </label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>大模型接口配置（OpenAI 兼容）</h2>
+        <p class="hint">
+          配置后可用于<strong>整句翻译</strong>及<strong>语境查词</strong>。API Key 仅保存在本机
+          <code>chrome.storage.local</code>，不同步、不写入日志、不会发送到所填接口以外的任何地址。
+        </p>
+
+        <div class="field">
+          <label for="baseUrl">接口地址（Base URL）</label>
+          <input
+            type="url"
+            id="baseUrl"
+            placeholder="https://api.openai.com/v1"
+            autocomplete="off"
+          />
+          <small>支持任何 OpenAI 兼容的 <code>/chat/completions</code> 接口（如 OpenAI、DeepSeek、OpenRouter、本地 Ollama 等）</small>
+        </div>
+
+        <div class="field">
+          <label for="apiKey">API Key</label>
+          <div class="password-wrap">
+            <input
+              type="password"
+              id="apiKey"
+              placeholder="sk-..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" id="toggleKeyBtn" class="btn-secondary btn-sm">显示</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="model">模型名</label>
+          <input
+            type="text"
+            id="model"
+            placeholder="gpt-4o-mini"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+
+        <div class="actions">
+          <button type="button" id="saveLlmBtn" class="btn-primary">保存并授权域名</button>
+          <button type="button" id="testLlmBtn" class="btn-secondary">测试连接</button>
+          <button type="button" id="clearLlmBtn" class="btn-ghost">清空配置</button>
+        </div>
+
+        <div id="llmStatus" class="status-msg" role="status" aria-live="polite"></div>
+      </section>
+
+      <section class="card">
+        <h2>缓存与离线词典</h2>
+        <div class="stats-grid">
+          <div class="stat-item">
+            <div class="stat-value" id="statTimedtext">-</div>
+            <div class="stat-label">已缓存字幕轨道</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-value" id="statTranslations">-</div>
+            <div class="stat-label">已缓存视频翻译</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-value" id="statLookups">-</div>
+            <div class="stat-label">已缓存查词结果</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-value" id="statEcdict">-</div>
+            <div class="stat-label">内置离线词典 (ECDICT)</div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" id="clearCacheBtn" class="btn-danger">清除缓存</button>
+          <button type="button" id="refreshStatsBtn" class="btn-ghost">刷新统计</button>
+        </div>
+        <div id="cacheStatus" class="status-msg" role="status" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <script type="module" src="./options.ts"></script>
+  </body>
+</html>

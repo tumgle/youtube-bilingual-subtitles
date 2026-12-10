@@ -1,0 +1,1335 @@
+import {
+  CONTENT_LOOKUP_TIMEOUT_MS,
+  DEFAULT_SYNC_SETTINGS,
+  getTargetLanguageName,
+  LOCAL_LLM_STORAGE_KEY,
+  SYNC_STORAGE_KEY,
+} from '../shared/constants';
+import { buildTimedtextCacheKey, buildVocabKey } from '../shared/hash';
+import { findActiveSentenceIndex, segmentSubtitles } from '../shared/segmenter';
+import { getLlmConfig, getSyncSettings, isLlmConfigured, saveSyncSettings } from '../shared/storage';
+import {
+  loadTrackWithEffectiveSource,
+  pickDefaultTrack,
+  resolveEffectiveTranslationSource,
+  toEffectiveSourceOverride,
+  type EffectiveTranslationResolution,
+} from '../shared/track-policy';
+import { matchesSavedVocab } from '../shared/vocab';
+import type {
+  CaptionTrack,
+  DisplayMode,
+  Json3Response,
+  LookupResult,
+  LookupTrigger,
+  Sentence,
+  SyncSettings,
+  TranslationSource,
+  VocabHighlightIndex,
+  VocabItem,
+} from '../shared/types';
+import {
+  fetchTimedtextJson3,
+  getPlayerCaptionsInfo,
+  sendBgMessage,
+  setPageHookDebugMode,
+} from './bridge';
+import {
+  ChromeTranslatorError,
+  ChromeTranslatorManager,
+  mergeChromeLookupResult,
+} from './chrome-translator';
+import { HoverLookupController } from './hover-controller';
+import { findStrictSentenceAtTime, VideoSubtitleOverlay } from './overlay';
+import { SubtitlePanel, type WordHoverMeta } from './panel';
+import { mapKeyToPlaybackAction, PlaybackController } from './playback-controller';
+import { PlayerControlToggle } from './player-toggle';
+import { LookupPopover } from './popover';
+import { createTranslationProvider } from './providers';
+
+class YouTubeSubtitleController {
+  private settings: SyncSettings = { ...DEFAULT_SYNC_SETTINGS };
+  private panel: SubtitlePanel;
+  private overlay: VideoSubtitleOverlay;
+  private playerToggle: PlayerControlToggle;
+  private popover: LookupPopover;
+  private hoverController: HoverLookupController<WordHoverMeta>;
+  private playbackController: PlaybackController;
+  private chromeTranslator = new ChromeTranslatorManager();
+  private chromeSupported: boolean | null = null;
+  private chromeSupportPromise: Promise<boolean> | null = null;
+  private currentResolution: EffectiveTranslationResolution | null = null;
+
+  private currentVideoId: string | null = null;
+  private currentVideoTitle = '';
+  private tracks: CaptionTrack[] = [];
+  private currentTrack: CaptionTrack | null = null;
+  private currentRawJson3: Json3Response | null = null;
+  private sentences: Sentence[] = [];
+  private translationsById: Record<string, string> = {};
+  private activeSentenceIdx = -1;
+
+  private loadAbort: AbortController | null = null;
+  private translateAbort: AbortController | null = null;
+  private activeLookupRequestId: string | null = null;
+  private activeLookupAbort: AbortController | null = null;
+  private activeLookupSentence: Sentence | null = null;
+
+  private savedVocabKeys = new Set<string>();
+  private savedVocabWords = new Set<string>();
+
+  private videoEl: HTMLVideoElement | null = null;
+  private pausedByPopover = false;
+  private playerResizeObserver: ResizeObserver | null = null;
+  private mountRetryTimer: number | null = null;
+
+  private readonly onVideoTimeUpdate = () => this.syncPlaybackHighlight(false);
+  private readonly onVideoSeeked = () => this.syncPlaybackHighlight(true);
+
+  constructor() {
+    this.panel = new SubtitlePanel({
+      onModeChange: (mode) => this.handleModeChange(mode),
+      onTargetLangChange: (lang) => this.handleTargetLangChange(lang),
+      onSourceChange: (src) => this.handleSourceChange(src),
+      onTrackChange: (vssId) => this.handleTrackChange(vssId),
+      onCollapseChange: (collapsed) => this.handleCollapseChange(collapsed),
+      onOpenOptions: () => this.openOptionsPage(),
+      onOpenVocab: () => this.openVocabPage(),
+      onSeek: (startSec, sentenceIndex) => this.seekTo(startSec, sentenceIndex),
+      onPrevSentence: () => this.playbackController.handleAction('prev'),
+      onNextSentence: () => this.playbackController.handleAction('next'),
+      onReplaySentence: () => this.playbackController.handleAction('replay'),
+      onToggleLoop: () => this.playbackController.handleAction('toggleLoop'),
+      onToggleAutoPause: () => this.playbackController.handleAction('toggleAutoPause'),
+      onToggleOverlay: () => void this.handleToggleOverlay(),
+      onLookupTerm: (term, sentence, rect, trigger) =>
+        this.handleLookupTerm(term, sentence, rect, trigger),
+      onWordHoverEnter: (meta) => this.hoverController.onWordEnter({ key: meta.key, meta }),
+      onWordHoverLeave: (key) => this.hoverController.onWordLeave(key),
+      onDragStateChange: (dragging) => this.hoverController.setDragging(dragging),
+      onWordClickOrPin: () => this.hoverController.onClickOrPin(),
+    });
+
+    this.popover = new LookupPopover({
+      onOpen: (trigger) => this.handlePopoverOpen(trigger),
+      onClose: (resumeVideo) => this.handlePopoverClose(resumeVideo),
+      onOpenOptions: () => this.openOptionsPage(),
+      onToggleSave: (result) => this.handleToggleSaveVocab(result),
+      onPointerEnter: () => this.hoverController.onPopoverEnter(),
+      onPointerLeave: () => this.hoverController.onPopoverLeave(),
+    });
+
+    this.overlay = new VideoSubtitleOverlay({
+      onLookupTerm: (term, sentence, rect, trigger) =>
+        this.handleLookupTerm(term, sentence, rect, trigger),
+      onWordHoverEnter: (meta) => this.hoverController.onWordEnter({ key: meta.key, meta }),
+      onWordHoverLeave: (key) => this.hoverController.onWordLeave(key),
+      onDragStateChange: (dragging) => this.hoverController.setDragging(dragging),
+      onWordClickOrPin: () => this.hoverController.onClickOrPin(),
+      onPositionChange: (bottomPercent) => {
+        this.settings = { ...this.settings, overlayBottomPercent: bottomPercent };
+        void saveSyncSettings({ overlayBottomPercent: bottomPercent });
+      },
+    });
+
+    this.playerToggle = new PlayerControlToggle({
+      onToggle: (nextEnabled) => this.handleExtensionToggle(nextEnabled),
+    });
+
+    this.hoverController = new HoverLookupController<WordHoverMeta>({
+      enabled: this.settings.hoverLookup,
+      isPinnedPopoverOpen: () => this.popover.isPinned(),
+      isHoverPopoverOpen: () => this.popover.isHoverOpen(),
+      isHoverPopoverLoading: () => this.popover.isHoverOpen() && this.popover.isLoading(),
+      onTriggerLookup: (target) => {
+        void this.handleLookupTerm(
+          target.meta.term,
+          target.meta.sentence,
+          target.meta.getAnchorRect(),
+          'hover',
+        );
+      },
+      onCancelLookup: () => this.cancelLookup(),
+      onCloseHoverPopover: () => this.popover.close(false),
+    });
+
+    this.playbackController = new PlaybackController({
+      onToggleLoop: (enabled) => {
+        this.settings = { ...this.settings, loopSentence: enabled };
+        this.panel.applySettings(this.settings);
+        void saveSyncSettings({ loopSentence: enabled });
+      },
+      onToggleAutoPause: (enabled) => {
+        this.settings = { ...this.settings, autoPauseSentence: enabled };
+        this.panel.applySettings(this.settings);
+        void saveSyncSettings({ autoPauseSentence: enabled });
+      },
+      onSeekSentence: (sentence) => {
+        this.seekTo(sentence.start, sentence.index);
+      },
+    });
+  }
+
+  async init(): Promise<void> {
+    this.settings = await getSyncSettings();
+    this.playerToggle.setEnabled(this.settings.extensionEnabled);
+    this.panel.applySettings(this.settings);
+    this.applyOverlaySettings();
+    this.hoverController.setEnabled(this.settings.hoverLookup);
+    this.playbackController.setLoopEnabled(this.settings.loopSentence);
+    this.playbackController.setAutoPauseEnabled(this.settings.autoPauseSentence);
+    void setPageHookDebugMode(this.settings.debugMode);
+    this.syncTheme();
+
+    // Global keyboard shortcuts for learning playback control (active only on /watch when enabled)
+    document.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (!this.settings.extensionEnabled || !this.currentVideoId || this.sentences.length === 0) {
+        return;
+      }
+      const action = mapKeyToPlaybackAction(e, this.settings.shortcutsEnabled);
+      if (!action) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.playbackController.handleAction(action);
+    });
+
+    // Detect Chrome Built-in Translator API support (ISOLATED or MAIN world)
+    void this.ensureChromeSupportDetected();
+
+    // Wire vocab matcher and load saved vocabulary index from IndexedDB
+    const vocabMatcher = (word: string) => matchesSavedVocab(word, this.savedVocabWords);
+    this.panel.setVocabMatcher(vocabMatcher);
+    this.overlay.setVocabMatcher(vocabMatcher);
+    void this.refreshVocabIndex();
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && this.currentVideoId) {
+        void this.refreshVocabIndex();
+      }
+    });
+
+    // Observe YouTube dark/light theme changes
+    const themeObserver = new MutationObserver(() => this.syncTheme());
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['dark'],
+    });
+
+    // Listen for settings changes from options page, popup, or other tabs
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'sync' && changes[SYNC_STORAGE_KEY]?.newValue) {
+        const prev = this.settings;
+        this.settings = {
+          ...DEFAULT_SYNC_SETTINGS,
+          ...(changes[SYNC_STORAGE_KEY].newValue as Partial<SyncSettings>),
+        };
+        this.playerToggle.setEnabled(this.settings.extensionEnabled);
+        this.panel.applySettings(this.settings);
+        this.applyOverlaySettings();
+        this.hoverController.setEnabled(this.settings.hoverLookup);
+        this.playbackController.setLoopEnabled(this.settings.loopSentence);
+        this.playbackController.setAutoPauseEnabled(this.settings.autoPauseSentence);
+        if (prev.debugMode !== this.settings.debugMode) {
+          void setPageHookDebugMode(this.settings.debugMode);
+        }
+
+        if (prev.extensionEnabled !== this.settings.extensionEnabled) {
+          this.applyExtensionEnabledState();
+          return;
+        }
+
+        if (!this.settings.extensionEnabled) {
+          return;
+        }
+
+        const isCurrentAsr = this.currentTrack?.kind === 'asr';
+        const segChanged =
+          !isCurrentAsr &&
+          (prev.translationSource === 'youtube') !== (this.settings.translationSource === 'youtube');
+        if (segChanged && this.currentRawJson3 && this.currentTrack) {
+          this.resegmentAndRenderFromRaw();
+        }
+
+        const translationSettingsChanged =
+          prev.targetLang !== this.settings.targetLang ||
+          (!isCurrentAsr && prev.translationSource !== this.settings.translationSource) ||
+          (isCurrentAsr && prev.asrTranslationSource !== this.settings.asrTranslationSource) ||
+          (prev.displayMode === 'original' && this.settings.displayMode === 'bilingual');
+        if (isCurrentAsr && prev.asrTranslationSource !== this.settings.asrTranslationSource && this.sentences.length === 0) {
+          void this.resolveTranslationForTrack(this.currentTrack).then((res) => {
+            if (this.currentTrack?.kind !== 'asr') return;
+            this.currentResolution = res;
+            this.panel.setEffectiveSourceOverride(toEffectiveSourceOverride(res));
+          });
+        }
+        if (translationSettingsChanged && this.sentences.length > 0 && this.settings.displayMode === 'bilingual') {
+          void this.startTranslation();
+        }
+      }
+      if (areaName === 'local' && changes[LOCAL_LLM_STORAGE_KEY]) {
+        // User just saved or updated LLM config -> retry LLM translation if active or if ASR needs fallback
+        const needsLlmForAsr =
+          this.currentTrack?.kind === 'asr' &&
+          this.currentResolution?.effectiveSource !== 'chrome';
+        if (
+          this.settings.extensionEnabled &&
+          this.currentVideoId &&
+          this.sentences.length > 0 &&
+          this.settings.displayMode === 'bilingual' &&
+          (this.settings.translationSource === 'llm' || needsLlmForAsr)
+        ) {
+          void this.startTranslation();
+        }
+      }
+    });
+
+    // YouTube SPA navigation listeners:
+    // On yt-navigate-start: immediately cancel in-flight translation/lookup requests for the old video
+    // On yt-navigate-finish: load the new video once YouTube's player has switched
+    window.addEventListener('yt-navigate-start', () => {
+      if (this.currentVideoId) {
+        this.cleanupCurrentVideo();
+        this.currentVideoId = null;
+      }
+    });
+    window.addEventListener('yt-navigate-finish', () => {
+      this.handleRouteChange();
+    });
+    window.addEventListener('popstate', () => {
+      this.handleRouteChange();
+    });
+
+    // Re-mount popover, control bar toggle, and overlay on fullscreen or YouTube player refresh
+    document.addEventListener('fullscreenchange', () => {
+      this.popover.mount();
+      if (this.currentVideoId) {
+        this.playerToggle.ensureMounted();
+        if (this.settings.extensionEnabled) {
+          const player = document.getElementById('movie_player');
+          if (player) this.overlay.mount(player);
+        }
+      }
+    });
+    window.addEventListener('yt-page-data-updated', () => {
+      if (this.currentVideoId) {
+        this.playerToggle.ensureMounted();
+      }
+    });
+    window.addEventListener('yt-player-updated', () => {
+      if (this.currentVideoId) {
+        this.playerToggle.ensureMounted();
+      }
+    });
+
+    // Initial check
+    this.handleRouteChange();
+  }
+
+  private getWatchVideoId(): string | null {
+    if (location.pathname !== '/watch') return null;
+    const v = new URLSearchParams(location.search).get('v');
+    return v && v.trim() ? v.trim() : null;
+  }
+
+  private handleRouteChange(): void {
+    const videoId = this.getWatchVideoId();
+
+    if (!videoId) {
+      // Non-watch pages (Home, Shorts, Search, etc.): cleanly hide/unmount and cancel requests
+      this.cleanupCurrentVideo();
+      this.currentVideoId = null;
+      this.panel.unmount();
+      this.overlay.unmount();
+      this.playerToggle.stopWatching();
+      this.stopObservingPlayer();
+      return;
+    }
+
+    this.playerToggle.startWatching();
+
+    if (!this.settings.extensionEnabled) {
+      if (videoId !== this.currentVideoId) {
+        this.cleanupCurrentVideo();
+        this.currentVideoId = videoId;
+      }
+      this.panel.unmount();
+      this.overlay.unmount();
+      this.stopObservingPlayer();
+      return;
+    }
+
+    if (videoId === this.currentVideoId && this.panel.isMounted()) {
+      this.attachVideoElement();
+      this.playerToggle.ensureMounted();
+      return;
+    }
+
+    // Switching to a new watch video
+    this.cleanupCurrentVideo();
+    this.currentVideoId = videoId;
+    this.ensureMountedAndLoad(videoId);
+  }
+
+  private handleExtensionToggle(nextEnabled: boolean): void {
+    if (this.settings.extensionEnabled === nextEnabled) return;
+    this.settings = { ...this.settings, extensionEnabled: nextEnabled };
+    this.playerToggle.setEnabled(nextEnabled);
+    this.applyExtensionEnabledState();
+    void saveSyncSettings({ extensionEnabled: nextEnabled });
+  }
+
+  private applyExtensionEnabledState(): void {
+    if (!this.settings.extensionEnabled) {
+      this.cleanupCurrentVideo();
+      this.panel.unmount();
+      this.overlay.unmount();
+      this.stopObservingPlayer();
+      this.applyOverlaySettings();
+      if (this.currentVideoId) {
+        this.playerToggle.startWatching();
+      }
+      return;
+    }
+
+    const videoId = this.getWatchVideoId();
+    if (!videoId) return;
+    this.currentVideoId = videoId;
+    this.playerToggle.startWatching();
+    this.ensureMountedAndLoad(videoId);
+  }
+
+  private cleanupCurrentVideo(): void {
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.cancelTranslation();
+    this.cancelLookup();
+    this.hoverController.reset();
+    void this.chromeTranslator.destroy();
+
+    this.popover.close(false);
+    this.pausedByPopover = false;
+
+    this.tracks = [];
+    this.currentTrack = null;
+    this.currentResolution = null;
+    this.currentRawJson3 = null;
+    this.currentVideoTitle = '';
+    this.sentences = [];
+    this.translationsById = {};
+    this.activeSentenceIdx = -1;
+    this.playbackController.setSentences([]);
+    this.overlay.updateSentence(null, null, 'en');
+
+    this.panel.setEffectiveSourceOverride(null);
+    this.panel.setBanner(null);
+    this.panel.setProgress(null);
+    this.panel.setTracks([]);
+    this.panel.showLoading('正在加载字幕...');
+
+    if (this.mountRetryTimer !== null) {
+      window.clearTimeout(this.mountRetryTimer);
+      this.mountRetryTimer = null;
+    }
+  }
+
+  private ensureMountedAndLoad(videoId: string): void {
+    const tryMount = (attempt: number) => {
+      if (this.currentVideoId !== videoId || !this.settings.extensionEnabled) return;
+
+      const secondary = this.findSecondaryContainer();
+      if (secondary) {
+        this.panel.mount(secondary);
+        this.overlay.mount(document.getElementById('movie_player'));
+        this.playerToggle.ensureMounted();
+        this.applyOverlaySettings();
+        this.observePlayerHeight();
+        this.attachVideoElement();
+        void this.loadVideoSubtitles(videoId);
+        return;
+      }
+
+      if (attempt < 40) {
+        this.mountRetryTimer = window.setTimeout(() => tryMount(attempt + 1), 200);
+      }
+    };
+
+    tryMount(0);
+  }
+
+  private findSecondaryContainer(): HTMLElement | null {
+    // Prefer #secondary-inner inside ytd-watch-flexy #secondary so panel sits cleanly at top of sidebar
+    const inner = document.querySelector<HTMLElement>('ytd-watch-flexy #secondary #secondary-inner');
+    if (inner) return inner;
+    const secondary = document.querySelector<HTMLElement>('ytd-watch-flexy #secondary');
+    if (secondary) return secondary;
+    return document.getElementById('secondary');
+  }
+
+  private observePlayerHeight(): void {
+    this.stopObservingPlayer();
+
+    const updateHeight = () => {
+      const player =
+        document.getElementById('movie_player') ||
+        document.querySelector<HTMLElement>('#player-container-outer');
+      const h = player?.getBoundingClientRect().height ?? 0;
+      if (h >= 240) {
+        this.panel.setHeight(h);
+      } else {
+        this.panel.setHeight(520);
+      }
+    };
+
+    updateHeight();
+
+    const target =
+      document.getElementById('movie_player') ||
+      document.querySelector<HTMLElement>('#player-container-outer');
+    if (target && typeof ResizeObserver !== 'undefined') {
+      this.playerResizeObserver = new ResizeObserver(() => updateHeight());
+      this.playerResizeObserver.observe(target);
+    }
+  }
+
+  private stopObservingPlayer(): void {
+    if (this.playerResizeObserver) {
+      this.playerResizeObserver.disconnect();
+      this.playerResizeObserver = null;
+    }
+  }
+
+  private attachVideoElement(): void {
+    const video = document.querySelector<HTMLVideoElement>('video.html5-main-video') || document.querySelector<HTMLVideoElement>('video');
+    if (video === this.videoEl) return;
+
+    if (this.videoEl) {
+      this.videoEl.removeEventListener('timeupdate', this.onVideoTimeUpdate);
+      this.videoEl.removeEventListener('seeked', this.onVideoSeeked);
+    }
+
+    this.videoEl = video;
+    this.playbackController.attachVideo(video);
+    if (this.videoEl) {
+      this.videoEl.addEventListener('timeupdate', this.onVideoTimeUpdate);
+      this.videoEl.addEventListener('seeked', this.onVideoSeeked);
+    }
+  }
+
+  private syncTheme(): void {
+    const isDark = document.documentElement.hasAttribute('dark');
+    this.panel.setTheme(isDark);
+    this.popover.setTheme(isDark);
+  }
+
+  private async loadVideoSubtitles(videoId: string): Promise<void> {
+    if (!this.settings.extensionEnabled) return;
+    this.loadAbort?.abort();
+    const abort = new AbortController();
+    this.loadAbort = abort;
+
+    this.panel.setBanner(null);
+    this.panel.setProgress(null);
+    this.panel.showLoading('正在获取字幕轨道...');
+
+    try {
+      const info = await getPlayerCaptionsInfo(videoId);
+      if (abort.signal.aborted || this.currentVideoId !== videoId) return;
+
+      this.currentVideoTitle = info.title || document.title.replace(/\s*-\s*YouTube$/i, '').trim();
+      this.tracks = info.tracks;
+      if (this.tracks.length === 0) {
+        this.panel.setTracks([]);
+        this.panel.showEmptyMessage('该视频没有可用字幕');
+        return;
+      }
+
+      const defaultTrack = pickDefaultTrack(
+        this.tracks,
+        info.defaultTrackIndex,
+        this.settings.targetLang,
+      );
+      this.panel.setTracks(this.tracks, defaultTrack.vssId);
+      await this.loadTrack(videoId, defaultTrack, abort.signal);
+    } catch (err) {
+      if (abort.signal.aborted || this.currentVideoId !== videoId) return;
+      if (this.tracks.length === 0) {
+        this.panel.setTracks([]);
+      }
+      const msg = err instanceof Error ? err.message : '加载字幕失败，请稍后重试';
+      this.panel.showEmptyMessage(msg.replace(/^RATE_LIMIT:/, ''));
+    }
+  }
+
+  private async loadTrack(
+    videoId: string,
+    track: CaptionTrack,
+    signal: AbortSignal,
+  ): Promise<void> {
+    this.cancelTranslation();
+    this.currentTrack = track;
+    this.currentRawJson3 = null;
+    this.sentences = [];
+    this.translationsById = {};
+    this.activeSentenceIdx = -1;
+    this.overlay.updateSentence(null, null, track.languageCode);
+
+    this.panel.setBanner(null);
+    this.panel.setProgress(null);
+    this.panel.showLoading(`正在拉取字幕 (${track.name})...`);
+
+    const isCancelled = () =>
+      signal.aborted || this.currentVideoId !== videoId || this.currentTrack !== track;
+
+    // Apply effective translation source immediately on track selection (before fetching caption body)
+    // so loading/failed ASR tracks still show the ASR translation mode and manual tracks restore user choice.
+    if (track.kind !== 'asr') {
+      this.panel.setEffectiveSourceOverride(null);
+    }
+
+    const loaded = await loadTrackWithEffectiveSource<Json3Response>({
+      resolve: () => this.resolveTranslationForTrack(track),
+      applyOverride: (resolution, override) => {
+        this.currentResolution = resolution;
+        this.panel.setEffectiveSourceOverride(override);
+      },
+      isCancelled,
+      fetchTrackData: async () => {
+        const ttCacheKey = buildTimedtextCacheKey(videoId, track.vssId, '');
+        let json3: Json3Response | null = null;
+
+        // Read original json3 from IndexedDB timedtext_cache first (zero YouTube request on hit)
+        try {
+          const cached = await sendBgMessage<Json3Response | null>({
+            type: 'GET_TIMEDTEXT_CACHE',
+            cacheKey: ttCacheKey,
+          });
+          if (cached && Array.isArray(cached.events) && cached.events.length > 0) {
+            json3 = cached;
+          }
+        } catch {
+          // ignore cache read failure
+        }
+        if (isCancelled()) return { events: [] };
+
+        if (!json3) {
+          json3 = await fetchTimedtextJson3({
+            videoId,
+            baseUrl: track.baseUrl,
+            lang: track.languageCode,
+            kind: track.kind,
+            name: track.name,
+          });
+          if (isCancelled()) return { events: [] };
+          if (json3 && Array.isArray(json3.events) && json3.events.length > 0) {
+            sendBgMessage({
+              type: 'SET_TIMEDTEXT_CACHE',
+              cacheKey: ttCacheKey,
+              data: json3,
+            }).catch(() => {});
+          }
+        }
+
+        return json3;
+      },
+    });
+    if (!loaded || isCancelled()) return;
+
+    const { resolution, data: json3 } = loaded;
+    this.currentRawJson3 = json3;
+
+    const sentences = segmentSubtitles(
+      json3,
+      track.languageCode,
+      this.settings.translationSource,
+      track.kind,
+    );
+    if (sentences.length === 0) {
+      this.panel.showEmptyMessage('该视频没有可用字幕');
+      return;
+    }
+
+    this.sentences = sentences;
+    this.playbackController.setSentences(sentences);
+    const isBilingual = this.settings.displayMode === 'bilingual';
+    const canTranslate = isBilingual && resolution.effectiveSource !== null;
+    this.panel.renderSentences(sentences, track.languageCode, canTranslate);
+
+    this.attachVideoElement();
+    this.syncPlaybackHighlight(true);
+
+    if (isBilingual) {
+      void this.startTranslation();
+    }
+  }
+
+  /**
+   * Re-segment cached raw json3 locally (no network re-fetch) when switching between
+   * cue-boundary mode ('youtube') and sentence mode ('llm' / 'chrome'), then snap highlight & scroll.
+   */
+  private resegmentAndRenderFromRaw(): void {
+    if (!this.currentRawJson3 || !this.currentTrack) return;
+    this.popover.close(false);
+    const sentences = segmentSubtitles(
+      this.currentRawJson3,
+      this.currentTrack.languageCode,
+      this.settings.translationSource,
+      this.currentTrack.kind,
+    );
+    this.sentences = sentences;
+    this.translationsById = {};
+    this.playbackController.setSentences(sentences);
+    this.activeSentenceIdx = -1;
+    const isBilingual = this.settings.displayMode === 'bilingual';
+    this.panel.renderSentences(sentences, this.currentTrack.languageCode, isBilingual);
+    this.attachVideoElement();
+    this.syncPlaybackHighlight(true);
+  }
+
+  private cancelTranslation(): void {
+    if (this.translateAbort) {
+      this.translateAbort.abort();
+      this.translateAbort = null;
+    }
+  }
+
+  private ensureChromeSupportDetected(): Promise<boolean> {
+    if (this.chromeSupported !== null) {
+      return Promise.resolve(this.chromeSupported);
+    }
+    if (!this.chromeSupportPromise) {
+      this.chromeSupportPromise = this.chromeTranslator
+        .detectSupport()
+        .then((supported) => {
+          this.chromeSupported = supported;
+          this.panel.setChromeTranslatorSupported(supported);
+          return supported;
+        })
+        .catch(() => {
+          this.chromeSupported = false;
+          this.panel.setChromeTranslatorSupported(false);
+          return false;
+        });
+    }
+    return this.chromeSupportPromise;
+  }
+
+  private async resolveTranslationForTrack(
+    track: CaptionTrack | null,
+  ): Promise<EffectiveTranslationResolution> {
+    const isAsr = track?.kind === 'asr';
+    if (!isAsr) {
+      return resolveEffectiveTranslationSource({
+        trackKind: track?.kind,
+        userSource: this.settings.translationSource,
+        chromeSupported: Boolean(this.chromeSupported),
+        llmConfigured: false,
+      });
+    }
+
+    const [chromeSupported, llmConfig] = await Promise.all([
+      this.ensureChromeSupportDetected(),
+      getLlmConfig(),
+    ]);
+    return resolveEffectiveTranslationSource({
+      trackKind: track.kind,
+      userSource: this.settings.translationSource,
+      asrUserSource: this.settings.asrTranslationSource,
+      chromeSupported,
+      llmConfigured: isLlmConfigured(llmConfig),
+    });
+  }
+
+  private async startTranslation(options?: {
+    allowChromeDownload?: boolean;
+    forceAsrLlmFallback?: boolean;
+    fallbackNotice?: string;
+  }): Promise<void> {
+    this.cancelTranslation();
+    if (!this.settings.extensionEnabled) return;
+
+    const videoId = this.currentVideoId;
+    const track = this.currentTrack;
+    if (!videoId || !track || this.sentences.length === 0) return;
+
+    const abort = new AbortController();
+    this.translateAbort = abort;
+
+    const isAsrTrack = track.kind === 'asr';
+    let resolution = await this.resolveTranslationForTrack(track);
+    if (abort.signal.aborted || this.currentVideoId !== videoId || this.currentTrack !== track) {
+      return;
+    }
+
+    if (isAsrTrack && options?.forceAsrLlmFallback) {
+      const llmConfig = await getLlmConfig();
+      if (abort.signal.aborted || this.currentVideoId !== videoId || this.currentTrack !== track) {
+        return;
+      }
+      if (isLlmConfigured(llmConfig)) {
+        resolution = {
+          effectiveSource: 'llm',
+          isAsrOverride: true,
+          fellBackToLlm: true,
+          notice:
+            options.fallbackNotice ??
+            'Chrome 内置翻译当前不可用，自动生成字幕已退回大模型翻译',
+        };
+      } else {
+        resolution = {
+          effectiveSource: null,
+          isAsrOverride: true,
+          fellBackToLlm: false,
+          notice:
+            options.fallbackNotice ??
+            'Chrome 内置翻译不支持该语言对且未配置大模型，自动生成字幕当前仅显示原文',
+        };
+      }
+    }
+
+    this.currentResolution = resolution;
+    this.panel.setEffectiveSourceOverride(toEffectiveSourceOverride(resolution));
+
+    this.panel.setBanner(null);
+    this.translationsById = {};
+
+    if (!resolution.effectiveSource) {
+      this.panel.clearPendingPlaceholders();
+      this.panel.setProgress(null);
+      this.syncOverlaySentence();
+      this.panel.setBanner(
+        'warn',
+        resolution.notice ||
+          '自动生成字幕需使用 Chrome 翻译（Chrome 138+）或已配置的大模型，当前仅显示原文',
+        { label: '打开设置', onClick: () => this.openOptionsPage() },
+      );
+      return;
+    }
+
+    this.panel.markTranslationsPending();
+    this.syncOverlaySentence();
+
+    if (resolution.fellBackToLlm && resolution.notice) {
+      this.panel.setBanner('warn', resolution.notice);
+    }
+
+    const provider = createTranslationProvider(resolution.effectiveSource, this.chromeTranslator);
+    const total = this.sentences.length;
+
+    if (provider.id === 'llm' || provider.id === 'chrome') {
+      this.panel.setProgress(`0/${total}`);
+    } else {
+      this.panel.setProgress('翻译中...');
+    }
+
+    try {
+      await provider.translate({
+        videoId,
+        track,
+        sentences: this.sentences,
+        targetLang: this.settings.targetLang,
+        getCurrentIndex: () => Math.max(0, this.activeSentenceIdx),
+        signal: abort.signal,
+        allowDownload: options?.allowChromeDownload ?? false,
+        onDownloadProgress: (pct) => {
+          if (abort.signal.aborted) return;
+          this.panel.setProgress(`下载模型 ${pct}%`);
+        },
+        onBatch: (partial) => {
+          if (abort.signal.aborted) return;
+          Object.assign(this.translationsById, partial);
+          this.panel.applyTranslations(partial);
+          this.syncOverlaySentence();
+        },
+        onProgress: (done, all) => {
+          if (abort.signal.aborted) return;
+          if (done >= all) {
+            this.panel.setProgress(null);
+          } else {
+            this.panel.setProgress(`${done}/${all}`);
+          }
+        },
+        onError: (message, code, info) => {
+          if (abort.signal.aborted) return;
+          const isFatal = info ? info.fatal : true;
+          const showSettings =
+            code === 'AUTH_ERROR' ||
+            code === 'PERMISSION_DENIED' ||
+            code === 'NOT_CONFIGURED' ||
+            code === 'INVALID_URL' ||
+            code === 'NOT_FOUND';
+          this.panel.setBanner(
+            'error',
+            message,
+            showSettings
+              ? { label: '打开设置', onClick: () => this.openOptionsPage() }
+              : undefined,
+          );
+          if (isFatal) {
+            this.panel.clearPendingPlaceholders();
+            this.panel.setProgress(null);
+          } else if (info?.failedIds?.length && info.retry) {
+            const retryFn = info.retry;
+            this.panel.markBatchFailed(info.failedIds, () => {
+              this.panel.setBanner(null);
+              void retryFn();
+            });
+          }
+        },
+      });
+
+      if (!abort.signal.aborted) {
+        this.panel.clearPendingPlaceholders();
+        this.panel.setProgress(null);
+      }
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      if (err instanceof ChromeTranslatorError) {
+        if (err.code === 'ABORTED') return;
+        this.panel.clearPendingPlaceholders();
+        this.panel.setProgress(null);
+
+        if (err.code === 'NEEDS_DOWNLOAD') {
+          this.panel.setBanner('warn', 'Chrome 内置翻译模型尚未下载', {
+            label: '点击下载 Chrome 翻译模型',
+            onClick: () => {
+              void this.startTranslation({ allowChromeDownload: true });
+            },
+          });
+          return;
+        }
+        if (err.code === 'UNAVAILABLE') {
+          if (isAsrTrack) {
+            const llmConfig = await getLlmConfig();
+            if (abort.signal.aborted) return;
+            if (isLlmConfigured(llmConfig)) {
+              void this.startTranslation({
+                forceAsrLlmFallback: true,
+                fallbackNotice: 'Chrome 内置翻译不支持该语言对，自动生成字幕已自动退回大模型翻译',
+              });
+              return;
+            }
+            this.currentResolution = {
+              effectiveSource: null,
+              isAsrOverride: true,
+              fellBackToLlm: false,
+            };
+            this.panel.setEffectiveSourceOverride({ active: true, effectiveSource: null });
+            this.panel.setBanner(
+              'warn',
+              'Chrome 内置翻译不支持该语言对，且未配置大模型，自动生成字幕当前仅显示原文',
+              { label: '打开设置', onClick: () => this.openOptionsPage() },
+            );
+            return;
+          }
+          this.panel.setBanner(
+            'warn',
+            'Chrome 内置翻译不支持该语言对，可切换至 YT 自动翻译或大模型',
+            {
+              label: '切回 YT 自动翻译',
+              onClick: () => {
+                void this.handleSourceChange('youtube');
+              },
+            },
+          );
+          return;
+        }
+        if (isAsrTrack) {
+          const llmConfig = await getLlmConfig();
+          if (abort.signal.aborted) return;
+          if (isLlmConfigured(llmConfig)) {
+            void this.startTranslation({
+              forceAsrLlmFallback: true,
+              fallbackNotice: `Chrome 翻译不可用（${err.message}），自动生成字幕已退回大模型翻译`,
+            });
+            return;
+          }
+          this.currentResolution = {
+            effectiveSource: null,
+            isAsrOverride: true,
+            fellBackToLlm: false,
+          };
+          this.panel.setEffectiveSourceOverride({ active: true, effectiveSource: null });
+          this.panel.setBanner(
+            'warn',
+            `Chrome 翻译不可用（${err.message}），且未配置大模型，自动生成字幕当前仅显示原文`,
+            { label: '打开设置', onClick: () => this.openOptionsPage() },
+          );
+          return;
+        }
+        this.panel.setBanner('error', err.message, {
+          label: '切回 YT 自动翻译',
+          onClick: () => {
+            void this.handleSourceChange('youtube');
+          },
+        });
+        return;
+      }
+
+      const msg = err instanceof Error ? err.message : '翻译失败';
+      const isYouTube = provider.id === 'youtube';
+      this.panel.setBanner(
+        isYouTube ? 'warn' : 'error',
+        msg,
+        isYouTube
+          ? {
+              label: '切换大模型',
+              onClick: () => this.handleSourceChange('llm'),
+            }
+          : {
+              label: '打开设置',
+              onClick: () => this.openOptionsPage(),
+            },
+      );
+      this.panel.clearPendingPlaceholders();
+      this.panel.setProgress(null);
+    }
+  }
+
+  private syncPlaybackHighlight(forceScroll: boolean): void {
+    if (!this.videoEl || this.sentences.length === 0) return;
+    const t = this.videoEl.currentTime;
+    const idx = findActiveSentenceIndex(this.sentences, t);
+    this.activeSentenceIdx = idx;
+    const sentenceId = idx >= 0 ? this.sentences[idx].id : null;
+    this.panel.setActiveSentence(sentenceId, forceScroll);
+    this.syncOverlaySentence();
+  }
+
+  private syncOverlaySentence(): void {
+    if (!this.videoEl || this.sentences.length === 0) {
+      this.overlay.updateSentence(null, null, this.currentTrack?.languageCode || 'en');
+      return;
+    }
+    const strict = findStrictSentenceAtTime(this.sentences, this.videoEl.currentTime);
+    const trans = strict ? this.translationsById[strict.id] ?? null : null;
+    this.overlay.updateSentence(strict, trans, this.currentTrack?.languageCode || 'en');
+  }
+
+  private applyOverlaySettings(): void {
+    this.overlay.applyConfig({
+      enabled: this.settings.extensionEnabled && this.settings.overlayEnabled,
+      displayMode: this.settings.displayMode,
+      fontSize: this.settings.overlayFontSize,
+      bgOpacity: this.settings.overlayBgOpacity,
+      bottomPercent: this.settings.overlayBottomPercent,
+    });
+  }
+
+  private seekTo(startSec: number, sentenceIndex?: number): void {
+    this.attachVideoElement();
+    if (!this.videoEl) return;
+    if (typeof sentenceIndex === 'number') {
+      this.playbackController.onManualJumpToSentence(sentenceIndex);
+    }
+    this.videoEl.currentTime = Math.max(0, startSec);
+    if (this.videoEl.paused) {
+      this.videoEl.play().catch(() => {});
+    }
+    this.syncPlaybackHighlight(true);
+  }
+
+  private async handleToggleOverlay(): Promise<void> {
+    const next = !this.settings.overlayEnabled;
+    this.settings = await saveSyncSettings({ overlayEnabled: next });
+    this.panel.applySettings(this.settings);
+    this.applyOverlaySettings();
+    this.syncOverlaySentence();
+  }
+
+  private openVocabPage(): void {
+    sendBgMessage({ type: 'OPEN_VOCAB_PAGE' }).catch(() => {});
+  }
+
+  private async handleModeChange(mode: DisplayMode): Promise<void> {
+    if (this.settings.displayMode === mode) return;
+    this.settings = await saveSyncSettings({ displayMode: mode });
+    this.panel.setDisplayMode(mode);
+    this.applyOverlaySettings();
+
+    if (mode === 'bilingual' && this.sentences.length > 0) {
+      void this.startTranslation();
+    } else if (mode === 'original') {
+      this.cancelTranslation();
+      this.panel.setProgress(null);
+      this.panel.setBanner(null);
+    }
+  }
+
+  private async handleTargetLangChange(targetLang: string): Promise<void> {
+    if (this.settings.targetLang === targetLang) return;
+    const isChrome =
+      this.currentResolution?.effectiveSource === 'chrome' ||
+      (this.currentTrack?.kind !== 'asr' && this.settings.translationSource === 'chrome');
+    this.settings = { ...this.settings, targetLang };
+    void saveSyncSettings({ targetLang });
+    if (isChrome) {
+      void this.chromeTranslator.destroy();
+    }
+    if (this.settings.displayMode === 'bilingual' && this.sentences.length > 0) {
+      // Called inside <select> change user gesture -> allow downloading model for new language pair
+      void this.startTranslation({ allowChromeDownload: isChrome });
+    }
+  }
+
+  private async handleSourceChange(translationSource: TranslationSource): Promise<void> {
+    if (this.currentTrack?.kind === 'asr') {
+      if (translationSource !== 'chrome' && translationSource !== 'llm') return;
+      if (
+        this.settings.asrTranslationSource === translationSource &&
+        this.currentResolution?.effectiveSource === translationSource
+      ) {
+        return;
+      }
+      const prevEffective = this.currentResolution?.effectiveSource;
+      this.settings = { ...this.settings, asrTranslationSource: translationSource };
+      // Persist ASR choice separately so the manual track's translationSource is never overwritten
+      void saveSyncSettings({ asrTranslationSource: translationSource });
+
+      if (prevEffective === 'chrome' && translationSource !== 'chrome') {
+        void this.chromeTranslator.destroy();
+      }
+
+      const resolution = await this.resolveTranslationForTrack(this.currentTrack);
+      this.currentResolution = resolution;
+      this.panel.setEffectiveSourceOverride(toEffectiveSourceOverride(resolution));
+
+      if (this.settings.displayMode === 'bilingual' && this.sentences.length > 0) {
+        void this.startTranslation({ allowChromeDownload: translationSource === 'chrome' });
+      }
+      return;
+    }
+
+    if (this.settings.translationSource === translationSource) return;
+    const prevSource = this.settings.translationSource;
+    this.settings = { ...this.settings, translationSource };
+    this.panel.applySettings(this.settings);
+
+    // Persist asynchronously so we preserve user activation from the <select> change event
+    void saveSyncSettings({ translationSource });
+
+    if (prevSource === 'chrome' && translationSource !== 'chrome') {
+      void this.chromeTranslator.destroy();
+    }
+
+    // Re-segment locally from cached json3 when switching between YouTube cue-boundary mode and LLM/Chrome sentence mode
+    const segModeChanged = (prevSource === 'youtube') !== (translationSource === 'youtube');
+    if (segModeChanged && this.currentRawJson3 && this.currentTrack) {
+      this.resegmentAndRenderFromRaw();
+    }
+
+    if (this.settings.displayMode === 'bilingual' && this.sentences.length > 0) {
+      void this.startTranslation({ allowChromeDownload: translationSource === 'chrome' });
+    }
+  }
+
+  private async handleTrackChange(vssId: string): Promise<void> {
+    const track = this.tracks.find((t) => t.vssId === vssId);
+    if (!track || !this.currentVideoId) return;
+    if (
+      this.settings.translationSource === 'chrome' ||
+      this.currentResolution?.effectiveSource === 'chrome'
+    ) {
+      void this.chromeTranslator.destroy();
+    }
+    this.loadAbort?.abort();
+    const abort = new AbortController();
+    this.loadAbort = abort;
+    try {
+      await this.loadTrack(this.currentVideoId, track, abort.signal);
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      this.panel.showEmptyMessage(err instanceof Error ? err.message : '切换轨道失败');
+    }
+  }
+
+  private async handleCollapseChange(panelCollapsed: boolean): Promise<void> {
+    this.settings = await saveSyncSettings({ panelCollapsed });
+  }
+
+  private openOptionsPage(): void {
+    sendBgMessage({ type: 'OPEN_OPTIONS' }).catch(() => {});
+  }
+
+  private cancelLookup(): void {
+    if (this.activeLookupAbort) {
+      this.activeLookupAbort.abort();
+      this.activeLookupAbort = null;
+    }
+    if (this.activeLookupRequestId) {
+      sendBgMessage({
+        type: 'CANCEL_REQUESTS',
+        requestIds: [this.activeLookupRequestId],
+      }).catch(() => {});
+      this.activeLookupRequestId = null;
+    }
+  }
+
+  private async handleLookupTerm(
+    term: string,
+    sentence: Sentence,
+    anchorRect: DOMRect,
+    trigger: LookupTrigger,
+  ): Promise<void> {
+    this.cancelLookup();
+
+    const requestId = `lk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const lookupAbort = new AbortController();
+    this.activeLookupRequestId = requestId;
+    this.activeLookupAbort = lookupAbort;
+    this.activeLookupSentence = sentence;
+
+    const sourceLang = this.currentTrack?.languageCode || 'en';
+    const currentSource: TranslationSource =
+      this.currentResolution?.effectiveSource ??
+      (this.currentTrack?.kind === 'asr' ? 'youtube' : this.settings.translationSource);
+    this.popover.showLoading(term, sourceLang, anchorRect, trigger);
+
+    // In 'chrome' mode, translate term in parallel using the same Translator instance (best-effort)
+    const chromeTermPromise: Promise<string | null> | null =
+      currentSource === 'chrome'
+        ? this.chromeTranslator.translateTermIfReady(
+            term,
+            sourceLang,
+            this.settings.targetLang,
+            lookupAbort.signal,
+          )
+        : null;
+
+    const isResultSaved = (res: LookupResult): boolean =>
+      this.savedVocabKeys.has(buildVocabKey(res.word, sentence.text));
+
+    try {
+      const result = await sendBgMessage<LookupResult>(
+        {
+          type: 'LOOKUP_TERM',
+          requestId,
+          term,
+          sentence: sentence.text,
+          sourceLang,
+          targetLang: this.settings.targetLang,
+          targetLangName: getTargetLanguageName(this.settings.targetLang),
+          translationSource: currentSource,
+        },
+        CONTENT_LOOKUP_TIMEOUT_MS,
+      );
+
+      if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+
+      if (chromeTermPromise) {
+        if (!result.notFound) {
+          // Offline hit: display immediately, then append "Chrome 翻译：xxx" once ready
+          this.popover.showResult(result, anchorRect, isResultSaved(result));
+          const chromeText = await chromeTermPromise;
+          if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+          this.activeLookupRequestId = null;
+          this.activeLookupAbort = null;
+          if (chromeText) {
+            const merged = mergeChromeLookupResult(result, chromeText);
+            this.popover.showResult(merged, anchorRect, isResultSaved(merged));
+          }
+          return;
+        }
+
+        // Offline miss: wait for Chrome translation so we don't flash "词典未收录" unnecessarily
+        const chromeText = await chromeTermPromise;
+        if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+        this.activeLookupRequestId = null;
+        this.activeLookupAbort = null;
+        const merged = mergeChromeLookupResult(result, chromeText);
+        this.popover.showResult(merged, anchorRect, isResultSaved(merged));
+        return;
+      }
+
+      this.activeLookupRequestId = null;
+      this.activeLookupAbort = null;
+      this.popover.showResult(result, anchorRect, isResultSaved(result));
+    } catch (err) {
+      if (this.activeLookupRequestId !== requestId || lookupAbort.signal.aborted) return;
+      this.activeLookupRequestId = null;
+      this.activeLookupAbort = null;
+      const errObj = err as Error & { code?: string };
+      if (errObj.code === 'ABORTED') return;
+      if (errObj.code === 'TIMEOUT') {
+        sendBgMessage({ type: 'CANCEL_REQUESTS', requestIds: [requestId] }).catch(() => {});
+      }
+      const showConfig =
+        errObj.code === 'AUTH_ERROR' ||
+        errObj.code === 'PERMISSION_DENIED' ||
+        errObj.code === 'NOT_CONFIGURED';
+      this.popover.showError(errObj.message || '查词失败', anchorRect, showConfig);
+    }
+  }
+
+  private async refreshVocabIndex(): Promise<void> {
+    try {
+      const index = await sendBgMessage<VocabHighlightIndex>({ type: 'VOCAB_GET_INDEX' });
+      this.savedVocabKeys = new Set(index.keys);
+      this.savedVocabWords = new Set(index.words);
+      this.panel.refreshVocabHighlights();
+      this.overlay.refreshVocabHighlights();
+    } catch {
+      // ignore
+    }
+  }
+
+  private async handleToggleSaveVocab(result: LookupResult): Promise<boolean> {
+    const sentence = this.activeLookupSentence;
+    const videoId = this.currentVideoId || '';
+    if (!sentence) return false;
+
+    const key = buildVocabKey(result.word, sentence.text);
+    if (this.savedVocabKeys.has(key)) {
+      await sendBgMessage({ type: 'VOCAB_DELETE', keys: [key] });
+      await this.refreshVocabIndex();
+      return false;
+    }
+
+    const item: VocabItem = {
+      key,
+      word: result.word.trim(),
+      wordLower: result.word.trim().toLowerCase().replace(/\s+/g, ' '),
+      lemma: result.lemma?.trim() || undefined,
+      phonetic: result.phonetic || undefined,
+      pos: result.pos || undefined,
+      meaning: result.chromeTranslation
+        ? `${result.commonMeaning}\nChrome 翻译：${result.chromeTranslation}`
+        : result.commonMeaning,
+      contextMeaning: result.contextMeaning || undefined,
+      sentence: sentence.text,
+      translation: this.translationsById[sentence.id] || '',
+      videoId,
+      videoTitle: this.currentVideoTitle || document.title.replace(/\s*-\s*YouTube$/i, '').trim(),
+      startTime: sentence.start,
+      createdAt: Date.now(),
+      source: result.source,
+    };
+
+    await sendBgMessage({ type: 'VOCAB_SAVE', item });
+    await this.refreshVocabIndex();
+    return true;
+  }
+
+  private handlePopoverOpen(trigger: LookupTrigger): void {
+    // Only click/phrase lookups pause video; hover popovers never pause playback
+    if (trigger !== 'click') return;
+    this.attachVideoElement();
+    if (this.settings.pauseOnLookup && this.videoEl && !this.videoEl.paused) {
+      this.videoEl.pause();
+      this.pausedByPopover = true;
+    }
+  }
+
+  private handlePopoverClose(resumeVideo: boolean): void {
+    this.hoverController.onPopoverClosed();
+    this.cancelLookup();
+    this.panel.clearWordSelection();
+    this.overlay.clearWordSelection();
+    if (resumeVideo && this.pausedByPopover && this.videoEl && this.videoEl.paused) {
+      this.videoEl.play().catch(() => {});
+    }
+    this.pausedByPopover = false;
+  }
+}
+
+const controller = new YouTubeSubtitleController();
+void controller.init();
