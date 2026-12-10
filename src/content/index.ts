@@ -10,6 +10,7 @@ import {
   isExtensionContextValid,
   onExtensionContextInvalidated,
 } from '../shared/extension-context';
+import { formatShortOfflineGloss } from '../shared/gloss';
 import { buildTimedtextCacheKey, buildVocabKey } from '../shared/hash';
 import { findActiveSentenceIndex, segmentSubtitles } from '../shared/segmenter';
 import { getLlmConfig, getSyncSettings, isLlmConfigured, saveSyncSettings } from '../shared/storage';
@@ -51,7 +52,7 @@ import { mapKeyToPlaybackAction, PlaybackController } from './playback-controlle
 import { PlayerControlToggle } from './player-toggle';
 import { LookupPopover } from './popover';
 import { createTranslationProvider, translateSingleSentence } from './providers';
-import { SentenceHoverController } from './sentence-hover-controller';
+import { SentenceHoverController, type HoverWordInfo } from './sentence-hover-controller';
 import { SentenceTranslationTooltip } from './sentence-tooltip';
 
 class YouTubeSubtitleController {
@@ -81,6 +82,8 @@ class YouTubeSubtitleController {
   private loadAbort: AbortController | null = null;
   private translateAbort: AbortController | null = null;
   private singleTranslateAbort: AbortController | null = null;
+  private offlineGlossCache = new Map<string, string | null>();
+  private glossRequestSeq = 0;
   private activeLookupRequestId: string | null = null;
   private activeLookupAbort: AbortController | null = null;
   private activeLookupSentence: Sentence | null = null;
@@ -168,13 +171,16 @@ class YouTubeSubtitleController {
       onLookupTerm: (term, sentence, rect, trigger) =>
         this.handleLookupTerm(term, sentence, rect, trigger),
       onWordHoverEnter: (meta) => {
-        this.sentenceHoverController.onWordEnter(meta.sentence.id);
+        this.sentenceHoverController.onWordEnter(meta.sentence.id, {
+          key: meta.key,
+          term: meta.term,
+        });
         this.hoverController.onWordEnter({ key: meta.key, meta });
       },
       onWordHoverLeave: (key) => {
         const sep = key.lastIndexOf(':');
         const sentenceId = sep >= 0 ? key.slice(0, sep) : key;
-        this.sentenceHoverController.onWordLeave(sentenceId);
+        this.sentenceHoverController.onWordLeave(sentenceId, key);
         this.hoverController.onWordLeave(key);
       },
       onRowHoverEnter: (meta) =>
@@ -205,16 +211,8 @@ class YouTubeSubtitleController {
     this.overlay = new VideoSubtitleOverlay({
       onLookupTerm: (term, sentence, rect, trigger) =>
         this.handleLookupTerm(term, sentence, rect, trigger),
-      onWordHoverEnter: (meta) => {
-        this.sentenceHoverController.onWordEnter(meta.sentence.id);
-        this.hoverController.onWordEnter({ key: meta.key, meta });
-      },
-      onWordHoverLeave: (key) => {
-        const sep = key.lastIndexOf(':');
-        const sentenceId = sep >= 0 ? key.slice(0, sep) : key;
-        this.sentenceHoverController.onWordLeave(sentenceId);
-        this.hoverController.onWordLeave(key);
-      },
+      onWordHoverEnter: (meta) => this.hoverController.onWordEnter({ key: meta.key, meta }),
+      onWordHoverLeave: (key) => this.hoverController.onWordLeave(key),
       onDragStateChange: (dragging) => this.hoverController.setDragging(dragging),
       onWordClickOrPin: () => this.hoverController.onClickOrPin(),
       onPositionChange: (bottomPercent) => {
@@ -248,8 +246,11 @@ class YouTubeSubtitleController {
       isActiveMode: () => this.settings.extensionEnabled && this.settings.displayMode === 'original',
       isLookupPopoverOpen: () => this.popover.isOpen(),
       isHoverLookupEnabled: () => this.settings.hoverLookup,
-      onTriggerSentence: (target) => {
-        void this.handleSentenceHoverTranslate(target.meta);
+      onTriggerSentence: (target, word) => {
+        void this.handleSentenceHoverTranslate(target.meta, word);
+      },
+      onActiveWordChange: (target, word) => {
+        void this.handleHoverWordGlossUpdate(target.meta, word);
       },
       onCancelAndHide: () => this.cancelSingleSentenceTranslationAndHide(),
     });
@@ -1315,6 +1316,8 @@ class YouTubeSubtitleController {
   }
 
   private cancelSingleSentenceTranslationAndHide(): void {
+    this.glossRequestSeq++;
+    this.panel.setHoveredWord(null);
     if (this.singleTranslateAbort) {
       this.singleTranslateAbort.abort();
       this.singleTranslateAbort = null;
@@ -1327,7 +1330,90 @@ class YouTubeSubtitleController {
     this.cancelSingleSentenceTranslationAndHide();
   }
 
-  private async handleSentenceHoverTranslate(meta: RowHoverMeta): Promise<void> {
+  private async lookupOfflineShortGloss(
+    term: string,
+    sentence: Sentence,
+  ): Promise<string | null> {
+    const cacheKey = term.trim().toLowerCase();
+    if (!cacheKey) return null;
+    if (this.offlineGlossCache.has(cacheKey)) {
+      return this.offlineGlossCache.get(cacheKey) ?? null;
+    }
+    if (this.contextInvalidated) return null;
+
+    try {
+      const requestId = `gl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const res = await sendBgMessage<LookupResult>(
+        {
+          type: 'LOOKUP_TERM',
+          requestId,
+          term,
+          sentence: sentence.text,
+          sourceLang: this.currentTrack?.languageCode || 'en',
+          targetLang: this.settings.targetLang,
+          targetLangName: getTargetLanguageName(this.settings.targetLang),
+          // Force strictly offline ECDICT + lemmatizer lookup; never call LLM
+          translationSource: 'youtube',
+        },
+        CONTENT_LOOKUP_TIMEOUT_MS,
+      );
+      if (!res || res.notFound) {
+        this.offlineGlossCache.set(cacheKey, null);
+        return null;
+      }
+      const shortGloss = formatShortOfflineGloss(res.commonMeaning);
+      this.offlineGlossCache.set(cacheKey, shortGloss);
+      return shortGloss;
+    } catch {
+      return null;
+    }
+  }
+
+  private async handleHoverWordGlossUpdate(
+    meta: RowHoverMeta,
+    word: HoverWordInfo | null,
+  ): Promise<void> {
+    const seq = ++this.glossRequestSeq;
+    this.panel.setHoveredWord(word?.key ?? null);
+
+    if (
+      !word ||
+      this.contextInvalidated ||
+      !this.settings.extensionEnabled ||
+      this.settings.displayMode !== 'original' ||
+      this.popover.isOpen()
+    ) {
+      this.sentenceTooltip.setWordGloss(null);
+      return;
+    }
+
+    const cacheKey = word.term.trim().toLowerCase();
+    if (this.offlineGlossCache.has(cacheKey)) {
+      const cached = this.offlineGlossCache.get(cacheKey) ?? null;
+      this.sentenceTooltip.setWordGloss(cached ? { word: word.term, meaning: cached } : null);
+      return;
+    }
+
+    // Clear stale gloss from previous word immediately while fetching offline gloss
+    this.sentenceTooltip.setWordGloss(null);
+    const meaning = await this.lookupOfflineShortGloss(word.term, meta.sentence);
+    if (
+      seq !== this.glossRequestSeq ||
+      this.contextInvalidated ||
+      !this.settings.extensionEnabled ||
+      this.settings.displayMode !== 'original' ||
+      this.popover.isOpen() ||
+      this.sentenceHoverController.getActiveSentenceId() !== meta.sentence.id
+    ) {
+      return;
+    }
+    this.sentenceTooltip.setWordGloss(meaning ? { word: word.term, meaning } : null);
+  }
+
+  private async handleSentenceHoverTranslate(
+    meta: RowHoverMeta,
+    word: HoverWordInfo | null,
+  ): Promise<void> {
     this.cancelSingleSentenceTranslationAndHide();
 
     if (
@@ -1342,6 +1428,9 @@ class YouTubeSubtitleController {
     const videoId = this.currentVideoId;
     const track = this.currentTrack;
     if (!videoId || !track) return;
+
+    // Highlight hovered word (if any) and resolve its offline short gloss in parallel
+    void this.handleHoverWordGlossUpdate(meta, word);
 
     const sentence = meta.sentence;
     const inMemory = this.translationsById[sentence.id]?.trim();

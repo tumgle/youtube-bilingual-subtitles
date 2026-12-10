@@ -12,6 +12,7 @@ export const PANEL_SHADOW_CSS = `
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.14);
   --word-hover-bg: rgba(37, 99, 235, 0.1);
+  --word-gloss-bg: rgba(0, 0, 0, 0.12);
   --word-select-bg: rgba(37, 99, 235, 0.24);
   --danger-bg: #fef2f2;
   --danger-border: #fecaca;
@@ -45,6 +46,7 @@ export const PANEL_SHADOW_CSS = `
   --accent: #60a5fa;
   --accent-soft: rgba(96, 165, 250, 0.2);
   --word-hover-bg: rgba(96, 165, 250, 0.16);
+  --word-gloss-bg: rgba(255, 255, 255, 0.22);
   --word-select-bg: rgba(96, 165, 250, 0.34);
   --danger-bg: rgba(185, 28, 28, 0.18);
   --danger-border: rgba(248, 113, 113, 0.35);
@@ -441,6 +443,13 @@ export const PANEL_SHADOW_CSS = `
   text-decoration-thickness: 1.5px;
   text-decoration-color: var(--accent);
   background: var(--word-hover-bg);
+}
+
+.word.is-hover-gloss {
+  background: var(--word-gloss-bg);
+  border-radius: 4px;
+  padding: 0 2px;
+  text-decoration: none;
 }
 
 .word.is-selected {

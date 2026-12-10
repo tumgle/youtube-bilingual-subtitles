@@ -109,6 +109,7 @@ export class SubtitlePanel {
   private rows = new Map<string, RowRefs>();
   private orderedIds: string[] = [];
   private activeId: string | null = null;
+  private hoveredWordSpan: HTMLSpanElement | null = null;
   private collapsed = false;
   private isVocabWord: (word: string) => boolean = () => false;
 
@@ -759,6 +760,24 @@ export class SubtitlePanel {
       for (const sp of row.wordSpans) {
         sp.classList.remove('is-selected');
       }
+    }
+  }
+
+  setHoveredWord(wordKey: string | null): void {
+    if (this.hoveredWordSpan) {
+      this.hoveredWordSpan.classList.remove('is-hover-gloss');
+      this.hoveredWordSpan = null;
+    }
+    if (!wordKey) return;
+    const sep = wordKey.lastIndexOf(':');
+    if (sep <= 0) return;
+    const sentenceId = wordKey.slice(0, sep);
+    const wordIdx = Number(wordKey.slice(sep + 1));
+    const row = this.rows.get(sentenceId);
+    const span = Number.isInteger(wordIdx) ? row?.wordSpans[wordIdx] : undefined;
+    if (span) {
+      span.classList.add('is-hover-gloss');
+      this.hoveredWordSpan = span;
     }
   }
 

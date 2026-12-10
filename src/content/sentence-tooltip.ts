@@ -1,6 +1,11 @@
 import { computeSentenceTooltipPosition, type RectLike } from './sentence-hover-controller';
 
-const TOOLTIP_SHADOW_CSS = `
+export interface WordGlossData {
+  word: string;
+  meaning: string;
+}
+
+export const TOOLTIP_SHADOW_CSS = `
 :host {
   all: initial;
   position: fixed;
@@ -18,14 +23,17 @@ const TOOLTIP_SHADOW_CSS = `
 .card {
   position: fixed;
   display: none;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: rgba(24, 24, 27, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  min-width: 240px;
+  max-width: 400px;
+  padding: 13px 18px;
+  border-radius: 14px;
+  background: #222224;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
   color: #f4f4f5;
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 15.5px;
+  line-height: 1.55;
+  text-align: right;
   word-break: break-word;
   pointer-events: none;
 }
@@ -34,19 +42,57 @@ const TOOLTIP_SHADOW_CSS = `
   display: block;
 }
 
+.card.is-fallback {
+  text-align: left;
+  font-size: 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+}
+
+.gloss-section {
+  display: none;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+  font-size: 15.5px;
+  line-height: 1.45;
+}
+
+.gloss-section.visible {
+  display: block;
+}
+
+.gloss-word {
+  color: #c9c46b;
+  font-weight: 500;
+}
+
+.gloss-sep {
+  color: #c9c46b;
+  margin: 0 5px;
+}
+
+.gloss-meaning {
+  color: #f4f4f5;
+}
+
+.sentence-section {
+  color: #f4f4f5;
+}
+
 .loading-row {
   display: inline-flex;
   align-items: center;
   gap: 7px;
   color: #a1a1aa;
-  font-size: 12px;
+  font-size: 13.5px;
 }
 
 .spinner {
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   border: 2px solid rgba(255, 255, 255, 0.18);
-  border-top-color: #60a5fa;
+  border-top-color: #c9c46b;
   border-radius: 50%;
   animation: spin 0.7s linear infinite;
   flex-shrink: 0;
@@ -62,18 +108,28 @@ const TOOLTIP_SHADOW_CSS = `
 
 .error-text {
   color: #fca5a5;
-  font-size: 12px;
+  font-size: 13px;
 }
 `;
 
 /**
- * Dark rounded floating card displaying a single hovered sentence's translation in original-only mode.
+ * LR-style dark rounded floating card placed to the left of the sidebar in original-only mode.
+ * Supports optional top word-gloss section (`word : short meaning`) separated by a hairline
+ * from the bottom sentence translation section.
  */
 export class SentenceTranslationTooltip {
   private readonly host: HTMLDivElement;
   private readonly shadow: ShadowRoot;
   private readonly card: HTMLDivElement;
+  private readonly glossSection: HTMLDivElement;
+  private readonly glossWordEl: HTMLSpanElement;
+  private readonly glossSepEl: HTMLSpanElement;
+  private readonly glossMeaningEl: HTMLSpanElement;
+  private readonly sentenceSection: HTMLDivElement;
+
   private visible = false;
+  private lastRowRect: RectLike | null = null;
+  private lastPanelRect: RectLike | null = null;
 
   constructor() {
     this.host = document.createElement('div');
@@ -87,6 +143,22 @@ export class SentenceTranslationTooltip {
     this.card = document.createElement('div');
     this.card.className = 'card';
     this.card.setAttribute('role', 'tooltip');
+
+    this.glossSection = document.createElement('div');
+    this.glossSection.className = 'gloss-section';
+    this.glossWordEl = document.createElement('span');
+    this.glossWordEl.className = 'gloss-word';
+    this.glossSepEl = document.createElement('span');
+    this.glossSepEl.className = 'gloss-sep';
+    this.glossSepEl.textContent = ':';
+    this.glossMeaningEl = document.createElement('span');
+    this.glossMeaningEl.className = 'gloss-meaning';
+    this.glossSection.append(this.glossWordEl, this.glossSepEl, this.glossMeaningEl);
+
+    this.sentenceSection = document.createElement('div');
+    this.sentenceSection.className = 'sentence-section';
+
+    this.card.append(this.glossSection, this.sentenceSection);
     this.shadow.appendChild(this.card);
   }
 
@@ -101,11 +173,23 @@ export class SentenceTranslationTooltip {
     return this.visible;
   }
 
-  showLoading(rowRect: RectLike, panelRect: RectLike): void {
+  setWordGloss(gloss: WordGlossData | null): void {
+    this.renderGloss(gloss);
+    if (this.visible && this.lastRowRect && this.lastPanelRect) {
+      this.positionCard(this.lastRowRect, this.lastPanelRect);
+    }
+  }
+
+  showLoading(rowRect: RectLike, panelRect: RectLike, gloss?: WordGlossData | null): void {
     this.mount();
     this.visible = true;
-    this.card.innerHTML = '';
+    this.lastRowRect = rowRect;
+    this.lastPanelRect = panelRect;
+    if (gloss !== undefined) {
+      this.renderGloss(gloss);
+    }
 
+    this.sentenceSection.innerHTML = '';
     const row = document.createElement('div');
     row.className = 'loading-row';
     const spinner = document.createElement('span');
@@ -113,35 +197,55 @@ export class SentenceTranslationTooltip {
     const text = document.createElement('span');
     text.textContent = '翻译中…';
     row.append(spinner, text);
-    this.card.appendChild(row);
+    this.sentenceSection.appendChild(row);
 
     this.card.classList.add('visible');
     this.positionCard(rowRect, panelRect);
   }
 
-  showTranslation(translation: string, rowRect: RectLike, panelRect: RectLike): void {
+  showTranslation(
+    translation: string,
+    rowRect: RectLike,
+    panelRect: RectLike,
+    gloss?: WordGlossData | null,
+  ): void {
     this.mount();
     this.visible = true;
-    this.card.innerHTML = '';
+    this.lastRowRect = rowRect;
+    this.lastPanelRect = panelRect;
+    if (gloss !== undefined) {
+      this.renderGloss(gloss);
+    }
 
+    this.sentenceSection.innerHTML = '';
     const textEl = document.createElement('div');
     textEl.className = 'translation-text';
     textEl.textContent = translation;
-    this.card.appendChild(textEl);
+    this.sentenceSection.appendChild(textEl);
 
     this.card.classList.add('visible');
     this.positionCard(rowRect, panelRect);
   }
 
-  showError(message: string, rowRect: RectLike, panelRect: RectLike): void {
+  showError(
+    message: string,
+    rowRect: RectLike,
+    panelRect: RectLike,
+    gloss?: WordGlossData | null,
+  ): void {
     this.mount();
     this.visible = true;
-    this.card.innerHTML = '';
+    this.lastRowRect = rowRect;
+    this.lastPanelRect = panelRect;
+    if (gloss !== undefined) {
+      this.renderGloss(gloss);
+    }
 
+    this.sentenceSection.innerHTML = '';
     const errEl = document.createElement('div');
     errEl.className = 'error-text';
     errEl.textContent = message;
-    this.card.appendChild(errEl);
+    this.sentenceSection.appendChild(errEl);
 
     this.card.classList.add('visible');
     this.positionCard(rowRect, panelRect);
@@ -150,31 +254,54 @@ export class SentenceTranslationTooltip {
   hide(): void {
     if (!this.visible) return;
     this.visible = false;
-    this.card.classList.remove('visible');
-    this.card.innerHTML = '';
+    this.lastRowRect = null;
+    this.lastPanelRect = null;
+    this.card.classList.remove('visible', 'is-fallback');
+    this.renderGloss(null);
+    this.sentenceSection.innerHTML = '';
+  }
+
+  private renderGloss(gloss: WordGlossData | null): void {
+    if (gloss && gloss.word.trim() && gloss.meaning.trim()) {
+      this.glossWordEl.textContent = gloss.word.trim();
+      this.glossMeaningEl.textContent = gloss.meaning.trim();
+      this.glossSection.classList.add('visible');
+    } else {
+      this.glossWordEl.textContent = '';
+      this.glossMeaningEl.textContent = '';
+      this.glossSection.classList.remove('visible');
+    }
   }
 
   private positionCard(rowRect: RectLike, panelRect: RectLike): void {
-    const maxW = Math.max(
-      180,
-      Math.min(340, Math.floor((panelRect.width || rowRect.width || 340) - 16), window.innerWidth - 16),
-    );
-    this.card.style.maxWidth = `${maxW}px`;
+    const isFullscreen = Boolean(document.fullscreenElement);
+    // First pass: apply maxWidth so getBoundingClientRect() measures wrapped height accurately
+    const initial = computeSentenceTooltipPosition({
+      rowRect,
+      panelRect,
+      tooltipSize: { width: 380, height: 52 },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      isFullscreen,
+    });
+    this.card.classList.toggle('is-fallback', initial.placement !== 'left');
+    this.card.style.maxWidth = `${initial.maxWidth}px`;
 
     const measured = this.card.getBoundingClientRect();
     const pos = computeSentenceTooltipPosition({
       rowRect,
       panelRect,
       tooltipSize: {
-        width: measured.width || maxW,
-        height: measured.height || 44,
+        width: measured.width || initial.maxWidth,
+        height: measured.height || 52,
       },
       viewport: {
         width: window.innerWidth,
         height: window.innerHeight,
       },
+      isFullscreen,
     });
 
+    this.card.classList.toggle('is-fallback', pos.placement !== 'left');
     this.card.style.maxWidth = `${pos.maxWidth}px`;
     this.card.style.left = `${pos.left}px`;
     this.card.style.top = `${pos.top}px`;

@@ -1,10 +1,14 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_SYNC_SETTINGS,
   SENTENCE_HOVER_DELAY_MS,
   SYNC_STORAGE_KEY,
 } from '../src/shared/constants';
+import { formatShortOfflineGloss } from '../src/shared/gloss';
 import { buildTranslationCacheKey } from '../src/shared/hash';
+import { generateLemmaCandidates } from '../src/shared/lemmatizer';
 import { getSyncSettings } from '../src/shared/storage';
 import type { CaptionTrack, Sentence } from '../src/shared/types';
 import { shouldSeekOnRowClick } from '../src/content/panel';
@@ -78,6 +82,7 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
     let lookupOpen = initial?.lookupOpen ?? false;
     let hoverLookupEnabled = initial?.hoverLookupEnabled ?? false;
     const onTriggerSentence = vi.fn();
+    const onActiveWordChange = vi.fn();
     const onCancelAndHide = vi.fn();
 
     const ctrl = new SentenceHoverController<{ text: string }>({
@@ -86,12 +91,14 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
       isLookupPopoverOpen: () => lookupOpen,
       isHoverLookupEnabled: () => hoverLookupEnabled,
       onTriggerSentence,
+      onActiveWordChange,
       onCancelAndHide,
     });
 
     return {
       ctrl,
       onTriggerSentence,
+      onActiveWordChange,
       onCancelAndHide,
       setActiveMode: (v: boolean) => {
         activeMode = v;
@@ -119,10 +126,13 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
     vi.advanceTimersByTime(SENTENCE_HOVER_DELAY_MS - 1);
     expect(onTriggerSentence).not.toHaveBeenCalled();
 
-    // Resting full delay on s_2 fires once
+    // Resting full delay on s_2 (whitespace, no word) fires once with word=null
     vi.advanceTimersByTime(1);
     expect(onTriggerSentence).toHaveBeenCalledTimes(1);
-    expect(onTriggerSentence).toHaveBeenCalledWith({ sentenceId: 's_2', meta: { text: 'row 2' } });
+    expect(onTriggerSentence).toHaveBeenCalledWith(
+      { sentenceId: 's_2', meta: { text: 'row 2' } },
+      null,
+    );
     expect(ctrl.getActiveSentenceId()).toBe('s_2');
 
     // Leaving s_2 hides immediately (0ms delay)
@@ -184,31 +194,131 @@ describe('SentenceHoverController (timing, original-only guard, lookup mutual ex
     expect(ctrl.getActiveSentenceId()).toBeNull();
   });
 
-  it('positions tooltip below row without covering it and flips above near bottom sidebar edge', () => {
+  it('positions LR-style card to the left of sidebar with vertical clamping, and falls back when fullscreen or sidebar not on right', () => {
     const panelRect = { left: 1000, right: 1380, top: 80, bottom: 680, width: 380, height: 600 };
     const viewport = { width: 1440, height: 900 };
 
-    // Middle row -> placed below without overlapping rowRect
+    // 1. Normal right-side sidebar: sits to the LEFT of sidebar with 12px gap, top-aligned with hovered row
     const midRow = { left: 1008, right: 1372, top: 240, bottom: 284, width: 364, height: 44 };
-    const belowPos = computeSentenceTooltipPosition({
+    const leftPos = computeSentenceTooltipPosition({
+      rowRect: midRow,
+      panelRect,
+      tooltipSize: { width: 380, height: 64 },
+      viewport,
+    });
+    expect(leftPos.placement).toBe('left');
+    expect(leftPos.left + 380).toBe(panelRect.left - 12);
+    expect(leftPos.top).toBe(midRow.top);
+
+    // 2. Near bottom viewport edge: shifts UP to stay within viewport, still on the left (never below row)
+    const bottomEdgeRow = { left: 1008, right: 1372, top: 850, bottom: 894, width: 364, height: 44 };
+    const clampedBottom = computeSentenceTooltipPosition({
+      rowRect: bottomEdgeRow,
+      panelRect,
+      tooltipSize: { width: 380, height: 110 },
+      viewport,
+    });
+    expect(clampedBottom.placement).toBe('left');
+    expect(clampedBottom.top).toBe(900 - 110 - 8);
+    expect(clampedBottom.left + 380).toBe(panelRect.left - 12);
+
+    // 3. Above top viewport edge: shifts DOWN to margin (8px)
+    const topEdgeRow = { left: 1008, right: 1372, top: -12, bottom: 32, width: 364, height: 44 };
+    const clampedTop = computeSentenceTooltipPosition({
+      rowRect: topEdgeRow,
+      panelRect,
+      tooltipSize: { width: 380, height: 80 },
+      viewport,
+    });
+    expect(clampedTop.placement).toBe('left');
+    expect(clampedTop.top).toBe(8);
+
+    // 4. Fullscreen or narrow layout where sidebar is NOT to the right of the video -> fallback below/above
+    const fsPos = computeSentenceTooltipPosition({
       rowRect: midRow,
       panelRect,
       tooltipSize: { width: 320, height: 52 },
       viewport,
+      isFullscreen: true,
     });
-    expect(belowPos.placement).toBe('below');
-    expect(belowPos.top).toBeGreaterThanOrEqual(midRow.bottom);
+    expect(fsPos.placement).toBe('below');
+    expect(fsPos.top).toBeGreaterThanOrEqual(midRow.bottom);
 
-    // Row near bottom edge of sidebar -> flips above row without overlapping rowRect
-    const bottomRow = { left: 1008, right: 1372, top: 626, bottom: 670, width: 364, height: 44 };
-    const abovePos = computeSentenceTooltipPosition({
-      rowRect: bottomRow,
-      panelRect,
+    const belowVideoPanel = { left: 24, right: 404, top: 80, bottom: 680, width: 380, height: 600 };
+    const belowVideoBottomRow = { left: 32, right: 396, top: 626, bottom: 670, width: 364, height: 44 };
+    const fallbackAbove = computeSentenceTooltipPosition({
+      rowRect: belowVideoBottomRow,
+      panelRect: belowVideoPanel,
       tooltipSize: { width: 320, height: 52 },
       viewport,
     });
-    expect(abovePos.placement).toBe('above');
-    expect(abovePos.top + 52).toBeLessThanOrEqual(bottomRow.top);
+    expect(fallbackAbove.placement).toBe('above');
+    expect(fallbackAbove.top + 52).toBeLessThanOrEqual(belowVideoBottomRow.top);
+  });
+
+  it('triggers sentence-only on whitespace, word+sentence on word, and updates only word gloss when moving across words in the same row', () => {
+    const { ctrl, onTriggerSentence, onActiveWordChange } = setup({ hoverLookupEnabled: false });
+
+    // Hovering a word inside row s_0 for 400ms passes both row and word
+    ctrl.onRowEnter({ sentenceId: 's_0', meta: { text: 'row 0' } });
+    ctrl.onWordEnter('s_0', { key: 's_0:3', term: 'pounds' });
+    vi.advanceTimersByTime(SENTENCE_HOVER_DELAY_MS);
+    expect(onTriggerSentence).toHaveBeenCalledTimes(1);
+    expect(onTriggerSentence).toHaveBeenLastCalledWith(
+      { sentenceId: 's_0', meta: { text: 'row 0' } },
+      { key: 's_0:3', term: 'pounds' },
+    );
+
+    // Moving to another word in the SAME row updates only the top word gloss without re-requesting sentence translation
+    ctrl.onWordLeave('s_0', 's_0:3');
+    expect(onActiveWordChange).toHaveBeenLastCalledWith(
+      { sentenceId: 's_0', meta: { text: 'row 0' } },
+      null,
+    );
+    ctrl.onWordEnter('s_0', { key: 's_0:8', term: 'maths' });
+    expect(onActiveWordChange).toHaveBeenLastCalledWith(
+      { sentenceId: 's_0', meta: { text: 'row 0' } },
+      { key: 's_0:8', term: 'maths' },
+    );
+    vi.advanceTimersByTime(SENTENCE_HOVER_DELAY_MS + 200);
+    // Sentence translation was NOT re-triggered!
+    expect(onTriggerSentence).toHaveBeenCalledTimes(1);
+  });
+
+  it('formats short offline ECDICT glosses (first POS line, max 3 senses, strips POS/domain tags) and supports lemmatization', () => {
+    // Matches real ECDICT entry for "pounds"
+    expect(formatShortOfflineGloss('n. 磅, 英镑；重击（pound复数形式）')).toBe('磅, 英镑, 重击');
+
+    // Only first POS line, max 3 senses, strips POS prefix
+    expect(
+      formatShortOfflineGloss(
+        'vt. 得到, 获得, 变成, 使得, 收获\nvi. 到达, 成为\n[计] 取得指令, 获取文件',
+      ),
+    ).toBe('得到, 获得, 变成');
+
+    // Strips [计] / [医] domain tags
+    expect(formatShortOfflineGloss('[计] 算法, 运算法则, 规则, 流程\n[医] 演算法')).toBe(
+      '算法, 运算法则, 规则',
+    );
+    expect(formatShortOfflineGloss('n. 银行, 堤, 岸\n[医] 库')).toBe('银行, 堤, 岸');
+
+    // Missing / empty returns null so top section is omitted
+    expect(formatShortOfflineGloss('')).toBeNull();
+    expect(formatShortOfflineGloss(undefined)).toBeNull();
+
+    // Real bundled ecdict-common.json + generateLemmaCandidates: "pounds" and "gotten" -> "get"
+    const dictPath = path.resolve(process.cwd(), 'public/assets/ecdict-common.json');
+    const bundle = JSON.parse(fs.readFileSync(dictPath, 'utf8')) as {
+      entries: Record<string, [string, string]>;
+      lemmas: Record<string, string>;
+    };
+    expect(formatShortOfflineGloss(bundle.entries.pounds?.[1])).toBe('磅, 英镑, 重击');
+
+    expect(bundle.entries.gotten).toBeUndefined();
+    const candidates = generateLemmaCandidates('gotten');
+    expect(candidates).toContain('get');
+    const resolvedEntry = candidates.map((c) => bundle.entries[c]).find(Boolean);
+    expect(formatShortOfflineGloss(resolvedEntry?.[1])).toBe('得到, 获得, 变成');
   });
 
   it('triggers sentence translation on words by default (hoverLookup=false) and suppresses on words only when hoverLookup=true', () => {
